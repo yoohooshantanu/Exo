@@ -35,6 +35,8 @@ from modules.retrieval_reproducibility import (
 )
 from api.models import AtmosphericRetrievalItem
 
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Metadata Completeness Tests (Audit 2)
@@ -129,10 +131,16 @@ class TestMetadataCompleteness:
 
     def test_complete_reference_and_complete_replay(self):
         """Audit 2: Reference 0610e9c7 and replay 7f28460b are both complete with verified manifest link."""
-        res_ref = classify_retrieval_four_dimensions(retrieval_id="0610e9c7-e600-4174-91d5-b02569105043")
+        res_ref = classify_retrieval_four_dimensions(
+            retrieval_id="0610e9c7-e600-4174-91d5-b02569105043",
+            outputs_root=FIXTURES_DIR,
+        )
         assert res_ref.metadata_completeness == MetadataCompleteness.COMPLETE
 
-        res_rep = classify_retrieval_four_dimensions(retrieval_id="7f28460b-9565-4aac-b07a-cf9d667ede3e")
+        res_rep = classify_retrieval_four_dimensions(
+            retrieval_id="7f28460b-9565-4aac-b07a-cf9d667ede3e",
+            outputs_root=FIXTURES_DIR,
+        )
         assert res_rep.metadata_completeness == MetadataCompleteness.COMPLETE
         assert "linked manifest cryptographically verified" in " ".join(res_rep.notes)
 
@@ -414,8 +422,6 @@ class TestScientificValidation:
 # 5. Invariants & Real Historical Record Tests (Audits 1, 2, 3)
 # ─────────────────────────────────────────────────────────────────────────────
 
-FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
-
 
 def _resolve_retrieval_files(rid: str):
     """Resolve config and posterior files from fixtures or runtime outputs."""
@@ -439,7 +445,9 @@ class TestClassificationInvariants:
         with open(post_p, "r", encoding="utf-8") as f:
             post = json.load(f)
 
-        res = classify_retrieval_four_dimensions(config=cfg, posterior=post, retrieval_id=rid)
+        res = classify_retrieval_four_dimensions(
+            config=cfg, posterior=post, retrieval_id=rid, outputs_root=FIXTURES_DIR
+        )
         assert res.metadata_completeness == MetadataCompleteness.COMPLETE
         assert res.replay_reproducibility == ReplayReproducibility.BITWISE_REPLAY_VERIFIED
         assert res.convergence_status == ConvergenceStatus.CONVERGENCE_NOT_ESTABLISHED
@@ -457,7 +465,9 @@ class TestClassificationInvariants:
         with open(post_p, "r", encoding="utf-8") as f:
             post = json.load(f)
 
-        res = classify_retrieval_four_dimensions(config=cfg, posterior=post, retrieval_id=rid)
+        res = classify_retrieval_four_dimensions(
+            config=cfg, posterior=post, retrieval_id=rid, outputs_root=FIXTURES_DIR
+        )
         # All convergence requirements satisfied:
         # converged=True, evidence_err=0.2687 <= 0.50, ESS=366.75 >= 100.0, N=1128, warnings=[]
         assert res.convergence_status == ConvergenceStatus.CONVERGENCE_ESTABLISHED
@@ -476,7 +486,9 @@ class TestClassificationInvariants:
         with open(post_p, "r", encoding="utf-8") as f:
             post = json.load(f)
 
-        res = classify_retrieval_four_dimensions(config=cfg, posterior=post, retrieval_id=rid)
+        res = classify_retrieval_four_dimensions(
+            config=cfg, posterior=post, retrieval_id=rid, outputs_root=FIXTURES_DIR
+        )
         assert res.metadata_completeness == MetadataCompleteness.PARTIAL
         assert res.replay_reproducibility == ReplayReproducibility.NOT_ATTEMPTED
         assert res.convergence_status == ConvergenceStatus.CONVERGENCE_NOT_ESTABLISHED
@@ -490,12 +502,39 @@ class TestClassificationInvariants:
             cmp_p = Path(f"outputs/replays/replay_{rid}/comparison_report.json")
         assert cmp_p.exists()
 
-        res = classify_retrieval_four_dimensions(retrieval_id=rid)
+        res = classify_retrieval_four_dimensions(retrieval_id=rid, outputs_root=FIXTURES_DIR)
         # Linked manifest d8b6ec05... is cryptographically verified on disk
         assert res.metadata_completeness == MetadataCompleteness.COMPLETE
         assert res.replay_reproducibility == ReplayReproducibility.BITWISE_REPLAY_VERIFIED
         assert res.convergence_status == ConvergenceStatus.CONVERGENCE_NOT_ESTABLISHED
         assert res.scientific_validation == ScientificValidation.NOT_VALIDATED
+
+    def test_default_lookup_ignores_tests_fixtures(self, tmp_path, monkeypatch):
+        """Proves production default lookup ignores tests/fixtures and only checks outputs/."""
+        # Point DEFAULT_OUTPUTS_ROOT to an empty directory to ensure nothing is picked up
+        empty_outputs = tmp_path / "empty_outputs"
+        empty_outputs.mkdir()
+        monkeypatch.setattr(
+            "modules.retrieval_reproducibility.DEFAULT_OUTPUTS_ROOT",
+            empty_outputs,
+        )
+        rid = "0610e9c7-e600-4174-91d5-b02569105043"
+        # Confirm fixture exists in tests/fixtures
+        assert (FIXTURES_DIR / "retrievals" / f"config_{rid}.json").exists()
+
+        # Default lookup without outputs_root must NOT find the fixture in tests/fixtures
+        res_default = classify_retrieval_four_dimensions(retrieval_id=rid)
+        assert res_default.metadata_completeness == MetadataCompleteness.INCOMPLETE
+        assert "Metadata incomplete: configuration record is missing." in res_default.notes
+
+        # Supplying outputs_root explicitly allows loading from fixtures
+        res_supplied = classify_retrieval_four_dimensions(retrieval_id=rid, outputs_root=FIXTURES_DIR)
+        assert res_supplied.metadata_completeness == MetadataCompleteness.COMPLETE
+
+        # Verify find_replay_evidence also adheres to default lookup vs explicit replays_dir
+        rep_id = "7f28460b-9565-4aac-b07a-cf9d667ede3e"
+        assert find_replay_evidence(rep_id) is None
+        assert find_replay_evidence(rep_id, replays_dir=FIXTURES_DIR / "replays") is not None
 
 
 # ─────────────────────────────────────────────────────────────────────────────

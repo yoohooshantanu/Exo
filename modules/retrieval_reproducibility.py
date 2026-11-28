@@ -1870,37 +1870,32 @@ def evaluate_retrieval_reproducibility(
     return status, notes
 
 
+DEFAULT_OUTPUTS_ROOT: Path = Path(__file__).resolve().parent.parent / "outputs"
+
+
 def find_replay_evidence(
     retrieval_id: str,
     replays_dir: Optional[Path] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Search outputs/replays/ (and tests/fixtures/replays/) for verified replay evidence
-    matching retrieval_id as either the original reference retrieval or the independent replay execution.
+    Search outputs/replays/ for verified replay evidence matching retrieval_id
+    as either the original reference retrieval or the independent replay execution.
     """
     if not retrieval_id:
         return None
-    search_dirs: List[Path] = []
-    if replays_dir:
-        search_dirs.append(replays_dir)
-    else:
-        project_root = Path(__file__).resolve().parent.parent
-        search_dirs.append(project_root / "outputs" / "replays")
-        search_dirs.append(project_root / "tests" / "fixtures" / "replays")
-
-    for rdir in search_dirs:
-        if not rdir.is_dir():
+    rdir = replays_dir or (DEFAULT_OUTPUTS_ROOT / "replays")
+    if not rdir.is_dir():
+        return None
+    for p in rdir.glob("**/comparison_report.json"):
+        try:
+            with open(p, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            orig_id = str(data.get("original", {}).get("retrieval_id", ""))
+            rep_id = str(data.get("replay", {}).get("retrieval_id", ""))
+            if str(retrieval_id) in (orig_id, rep_id):
+                return data
+        except Exception:
             continue
-        for p in rdir.glob("**/comparison_report.json"):
-            try:
-                with open(p, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                orig_id = str(data.get("original", {}).get("retrieval_id", ""))
-                rep_id = str(data.get("replay", {}).get("retrieval_id", ""))
-                if str(retrieval_id) in (orig_id, rep_id):
-                    return data
-            except Exception:
-                continue
     return None
 
 
@@ -1913,6 +1908,7 @@ def classify_retrieval_four_dimensions(
     execution_status: str = "completed",
     retrieval_id: Optional[str] = None,
     require_disk_verification: bool = False,
+    outputs_root: Optional[Path] = None,
 ) -> FourDimensionalClassification:
     """
     Independently classifies an atmospheric retrieval along four orthogonal dimensions:
@@ -1928,76 +1924,62 @@ def classify_retrieval_four_dimensions(
     # ── Check for persisted artifacts resolution if config is None ────────────
     is_replay_record = False
     manifest_link_verified = False
+    root = outputs_root or DEFAULT_OUTPUTS_ROOT
+    ret_dir = root / "retrievals"
+    rep_dir = root / "replays" / f"replay_{retrieval_id}" if retrieval_id else None
+
     if config is None and retrieval_id:
-        project_root = Path(__file__).resolve().parent.parent
-        # 1. Check primary outputs/retrievals and tests/fixtures/retrievals directories
-        search_ret_dirs = [
-            project_root / "outputs" / "retrievals",
-            project_root / "tests" / "fixtures" / "retrievals",
-        ]
-        for r_dir in search_ret_dirs:
-            if not r_dir.is_dir():
-                continue
-            retrieval_cfg_file = r_dir / f"config_{retrieval_id}.json"
+        # 1. Check primary retrievals directory
+        if ret_dir.is_dir():
+            retrieval_cfg_file = ret_dir / f"config_{retrieval_id}.json"
             if not retrieval_cfg_file.is_file():
-                retrieval_cfg_file = r_dir / f"{retrieval_id}_config.json"
+                retrieval_cfg_file = ret_dir / f"{retrieval_id}_config.json"
             if retrieval_cfg_file.is_file():
                 try:
                     with open(retrieval_cfg_file, "r", encoding="utf-8") as f:
                         config = json.load(f)
                     if posterior is None:
-                        retrieval_post_file = r_dir / f"posterior_{retrieval_id}.json"
+                        retrieval_post_file = ret_dir / f"posterior_{retrieval_id}.json"
                         if retrieval_post_file.is_file():
                             with open(retrieval_post_file, "r", encoding="utf-8") as pf:
                                 posterior = json.load(pf)
-                    break
                 except Exception as e:
                     notes.append(f"Error reading persisted retrieval files: {e}")
 
-        # 2. Check replay directory outputs/replays/replay_{retrieval_id} or tests/fixtures/replays
-        if config is None:
-            search_rep_dirs = [
-                project_root / "outputs" / "replays" / f"replay_{retrieval_id}",
-                project_root / "tests" / "fixtures" / "replays" / f"replay_{retrieval_id}",
-            ]
-            for replay_dir in search_rep_dirs:
-                if not replay_dir.is_dir():
-                    continue
-                preflight_file = replay_dir / "preflight_report.json"
-                if preflight_file.is_file():
-                    is_replay_record = True
-                    try:
-                        with open(preflight_file, "r", encoding="utf-8") as pf:
-                            preflight = json.load(pf)
-                        man_path_str = preflight.get("manifest_path")
-                        man_sha = preflight.get("manifest_sha256")
-                        man_file = Path(man_path_str) if man_path_str else None
-                        if man_file and not man_file.is_file():
-                            for r_dir in search_ret_dirs:
-                                candidate = r_dir / man_file.name
-                                if candidate.is_file():
-                                    man_file = candidate
-                                    break
-                        if man_file and man_file.is_file() and man_sha:
-                            calc_sha = hashlib.sha256(man_file.read_bytes()).hexdigest()
-                            if calc_sha.lower() == str(man_sha).lower():
-                                manifest_link_verified = True
-                                with open(man_file, "r", encoding="utf-8") as mf:
-                                    config = json.load(mf)
-                                notes.append(f"Replay verified against linked reference manifest (SHA-256: {man_sha[:12]}...).")
-                            else:
-                                notes.append(f"Linked reference manifest SHA-256 mismatch (expected {man_sha[:12]}..., got {calc_sha[:12]}...).")
+        # 2. Check replay directory
+        if config is None and rep_dir and rep_dir.is_dir():
+            preflight_file = rep_dir / "preflight_report.json"
+            if preflight_file.is_file():
+                is_replay_record = True
+                try:
+                    with open(preflight_file, "r", encoding="utf-8") as pf:
+                        preflight = json.load(pf)
+                    man_path_str = preflight.get("manifest_path")
+                    man_sha = preflight.get("manifest_sha256")
+                    man_file = Path(man_path_str) if man_path_str else None
+                    if man_file and not man_file.is_file():
+                        candidate = ret_dir / man_file.name
+                        if candidate.is_file():
+                            man_file = candidate
+                    if man_file and man_file.is_file() and man_sha:
+                        calc_sha = hashlib.sha256(man_file.read_bytes()).hexdigest()
+                        if calc_sha.lower() == str(man_sha).lower():
+                            manifest_link_verified = True
+                            with open(man_file, "r", encoding="utf-8") as mf:
+                                config = json.load(mf)
+                            notes.append(f"Replay verified against linked reference manifest (SHA-256: {man_sha[:12]}...).")
                         else:
-                            notes.append("Linked reference manifest file not found on disk.")
+                            notes.append(f"Linked reference manifest SHA-256 mismatch (expected {man_sha[:12]}..., got {calc_sha[:12]}...).")
+                    else:
+                        notes.append("Linked reference manifest file not found on disk.")
 
-                        if posterior is None:
-                            post_file = replay_dir / f"posterior_{retrieval_id}.json"
-                            if post_file.is_file():
-                                with open(post_file, "r", encoding="utf-8") as pf_post:
-                                    posterior = json.load(pf_post)
-                        break
-                    except Exception as e:
-                        notes.append(f"Error inspecting replay directory: {e}")
+                    if posterior is None:
+                        post_file = rep_dir / f"posterior_{retrieval_id}.json"
+                        if post_file.is_file():
+                            with open(post_file, "r", encoding="utf-8") as pf_post:
+                                posterior = json.load(pf_post)
+                except Exception as e:
+                    notes.append(f"Error inspecting replay directory: {e}")
 
     # ── Dimension 1: Metadata Completeness ───────────────────────────────────
     if config is None:
@@ -2091,7 +2073,7 @@ def classify_retrieval_four_dimensions(
     # ── Dimension 2: Computational Replay Reproducibility ────────────────────
     # Invariant: A recorded seed or rstate_injected alone NEVER qualifies as replay verification!
     if replay_evidence is None and retrieval_id:
-        replay_evidence = find_replay_evidence(str(retrieval_id))
+        replay_evidence = find_replay_evidence(str(retrieval_id), replays_dir=root / "replays")
 
     if replay_evidence is None:
         replay_status = ReplayReproducibility.NOT_ATTEMPTED
