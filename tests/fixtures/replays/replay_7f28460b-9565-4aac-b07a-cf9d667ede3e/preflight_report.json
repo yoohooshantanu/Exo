@@ -1,0 +1,8 @@
+{
+  "reference_retrieval_id": "0610e9c7-e600-4174-91d5-b02569105043",
+  "replay_id": "7f28460b-9565-4aac-b07a-cf9d667ede3e",
+  "preflight_status": "PASSED",
+  "manifest_path": "config_0610e9c7-e600-4174-91d5-b02569105043.json",
+  "manifest_sha256": "89121cf763b27eeed29a20059039f178e195f069697924fdcf8ee2ea64923dc4",
+  "output_directory": "replays/replay_7f28460b-9565-4aac-b07a-cf9d667ede3e"
+}

@@ -16,8 +16,12 @@ for p in [str(PROJECT_ROOT), str(PROJECT_ROOT / "modules")]:
 
 def pytest_configure(config):
     """Called before collection. Patch everything here."""
-    # Set dummy DB URL
-    os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/testdb"
+    # Ensure runtime directories exist for tests when fresh clone lacks gitignored outputs/
+    for d in ["outputs/retrievals", "outputs/replays", "outputs/snapshots"]:
+        (PROJECT_ROOT / d).mkdir(parents=True, exist_ok=True)
+
+    # Set dummy DB URL if not set
+    os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost:5432/testdb")
 
     # Mock heavy native dependencies only if not installed in the test env
     try:

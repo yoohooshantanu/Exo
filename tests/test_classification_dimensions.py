@@ -414,12 +414,24 @@ class TestScientificValidation:
 # 5. Invariants & Real Historical Record Tests (Audits 1, 2, 3)
 # ─────────────────────────────────────────────────────────────────────────────
 
+FIXTURES_DIR = Path(__file__).resolve().parent / "fixtures"
+
+
+def _resolve_retrieval_files(rid: str):
+    """Resolve config and posterior files from fixtures or runtime outputs."""
+    cfg_p = FIXTURES_DIR / "retrievals" / f"config_{rid}.json"
+    post_p = FIXTURES_DIR / "retrievals" / f"posterior_{rid}.json"
+    if not (cfg_p.exists() and post_p.exists()):
+        cfg_p = Path(f"outputs/retrievals/config_{rid}.json")
+        post_p = Path(f"outputs/retrievals/posterior_{rid}.json")
+    return cfg_p, post_p
+
+
 class TestClassificationInvariants:
     def test_invariant_1_bitwise_reproducible_unconverged(self):
         """Invariant 1: Reference retrieval 0610e9c7 is bitwise reproducible but unconverged."""
         rid = "0610e9c7-e600-4174-91d5-b02569105043"
-        cfg_p = Path(f"outputs/retrievals/config_{rid}.json")
-        post_p = Path(f"outputs/retrievals/posterior_{rid}.json")
+        cfg_p, post_p = _resolve_retrieval_files(rid)
         assert cfg_p.exists() and post_p.exists()
 
         with open(cfg_p, "r", encoding="utf-8") as f:
@@ -437,8 +449,7 @@ class TestClassificationInvariants:
     def test_invariant_2_converged_not_replayed_c461200f(self):
         """Audit 1 & Invariant 2: Retrieval c461200f satisfies all convergence criteria with ESS=366.8, not replayed."""
         rid = "c461200f-a608-4d1f-b433-68d033072dc6"
-        cfg_p = Path(f"outputs/retrievals/config_{rid}.json")
-        post_p = Path(f"outputs/retrievals/posterior_{rid}.json")
+        cfg_p, post_p = _resolve_retrieval_files(rid)
         assert cfg_p.exists() and post_p.exists()
 
         with open(cfg_p, "r", encoding="utf-8") as f:
@@ -457,8 +468,7 @@ class TestClassificationInvariants:
     def test_invariant_3_older_retrieval_missing_raw_posterior(self):
         """Invariant 3: Historical retrieval 9daa7eba lacks raw posterior logs and opacity interception."""
         rid = "9daa7eba-c779-4def-8a85-967e2757dec5"
-        cfg_p = Path(f"outputs/retrievals/config_{rid}.json")
-        post_p = Path(f"outputs/retrievals/posterior_{rid}.json")
+        cfg_p, post_p = _resolve_retrieval_files(rid)
         assert cfg_p.exists() and post_p.exists()
 
         with open(cfg_p, "r", encoding="utf-8") as f:
@@ -475,7 +485,9 @@ class TestClassificationInvariants:
     def test_invariant_4_replay_execution_record_7f28460b(self):
         """Audit 2: Replay 7f28460b resolves linked reference manifest, verifies bitwise replay."""
         rid = "7f28460b-9565-4aac-b07a-cf9d667ede3e"
-        cmp_p = Path(f"outputs/replays/replay_{rid}/comparison_report.json")
+        cmp_p = FIXTURES_DIR / "replays" / f"replay_{rid}" / "comparison_report.json"
+        if not cmp_p.exists():
+            cmp_p = Path(f"outputs/replays/replay_{rid}/comparison_report.json")
         assert cmp_p.exists()
 
         res = classify_retrieval_four_dimensions(retrieval_id=rid)
