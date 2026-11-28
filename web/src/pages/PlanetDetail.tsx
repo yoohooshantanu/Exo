@@ -214,8 +214,18 @@ export default function PlanetDetail() {
                   </span>
                 </p>
                 {planet.habitability?.is_imputed && (
-                  <Badge variant="outline" className="text-[9px] border-amber-500/50 text-amber-500 hover:bg-amber-500/10" title="Mass imputed from radius ($M \sim R^3$). XUV score and composite IQR unreliable.">
+                  <Badge variant="outline" className="text-[9px] border-amber-500/50 text-amber-500 hover:bg-amber-500/10" title="Mass imputed from M-R relationship or unmeasured. Empirical density/escape ESI and rocky boost excluded.">
                     Mass Imputed
+                  </Badge>
+                )}
+                {planet.habitability?.mass_estimated_for_esi && (
+                  <Badge variant="outline" className="text-[9px] border-amber-500/50 text-amber-400 hover:bg-amber-500/10" title="Mass estimated from radius strictly for similarity (ESI) calculation. Excluded from empirical density/escape checks and rocky boost.">
+                    Mass Estimated for ESI
+                  </Badge>
+                )}
+                {planet.habitability?.radius_provenance === "radius estimated" && (
+                  <Badge variant="outline" className="text-[9px] border-blue-500/50 text-blue-400 hover:bg-blue-500/10" title="Radius estimated from mass. Density/escape ESI and rocky boost excluded.">
+                    Radius Estimated
                   </Badge>
                 )}
               </div>

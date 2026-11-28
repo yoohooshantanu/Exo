@@ -90,26 +90,67 @@ NASA_CLASSES = {
 # ── Data fetching ────────────────────────────────────────────────────────────
 
 def fetch_planet_data(session):
-    """Fetch confirmed planets with clustering features."""
+    """Fetch confirmed planets with clustering features.
+    Sets density_earth to NaN for planets where mass is imputed (M-R relationship),
+    minimum mass (Msini), or unknown provenance, so taxonomy clustering never
+    groups planets based on non-empirical or unconstrained densities."""
     rows = session.execute(text("""
         SELECT
             p.planet_id, p.planet_name, p.discovery_method,
             MAX(CASE WHEN pp.param_name='radius_earth'       THEN pp.value END) AS radius_earth,
+            MAX(CASE WHEN pp.param_name='radius_earth'       THEN pp.is_imputed::int END) AS is_radius_imputed,
+            MAX(CASE WHEN pp.param_name='radius_earth'       THEN (pp.raw_source->>'limit_flag')::int END) AS radius_earth_lim,
             MAX(CASE WHEN pp.param_name='density_earth'      THEN pp.value END) AS density_earth,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.is_imputed::int END) AS is_imputed,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN (pp.raw_source->>'limit_flag')::int END) AS mass_earth_lim,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.raw_source::text END) AS mass_raw_source,
             MAX(CASE WHEN pp.param_name='period_days'        THEN pp.value END) AS period_days,
+            MAX(CASE WHEN pp.param_name='period_days'        THEN (pp.raw_source->>'limit_flag')::int END) AS period_days_lim,
             MAX(CASE WHEN pp.param_name='eq_temperature_k'   THEN pp.value END) AS eq_temperature_k,
-            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS semi_major_axis_au
+            MAX(CASE WHEN pp.param_name='eq_temperature_k'   THEN (pp.raw_source->>'limit_flag')::int END) AS eq_temperature_lim,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS semi_major_axis_au,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN (pp.raw_source->>'limit_flag')::int END) AS semi_major_axis_lim
         FROM planets p
         LEFT JOIN planet_parameters pp
             ON pp.planet_id=p.planet_id AND pp.is_default=true AND pp.valid_to IS NULL
         WHERE p.status='confirmed'
         GROUP BY p.planet_id, p.planet_name, p.discovery_method
     """)).fetchall()
-    return pd.DataFrame(rows, columns=[
+    df = pd.DataFrame(rows, columns=[
+        "planet_id", "planet_name", "discovery_method",
+        "radius_earth", "is_radius_imputed", "radius_earth_lim", "density_earth",
+        "is_imputed", "mass_earth_lim", "mass_raw_source",
+        "period_days", "period_days_lim",
+        "eq_temperature_k", "eq_temperature_lim",
+        "semi_major_axis_au", "semi_major_axis_lim"
+    ])
+
+    import json
+    def clean_density(row):
+        if bool(row.get("is_imputed")) or bool(row.get("is_radius_imputed")):
+            return np.nan
+        if row.get("mass_earth_lim") not in (0, None, "0") or row.get("radius_earth_lim") not in (0, None, "0"):
+            return np.nan
+        raw_src = row.get("mass_raw_source")
+        if not raw_src:
+            return np.nan
+        try:
+            data = json.loads(raw_src) if isinstance(raw_src, str) else raw_src
+            if data.get("is_minimum_mass"):
+                return np.nan
+            prov = data.get("pl_bmassprov")
+            if prov not in ("Mass", "Msin(i)/sin(i)"):
+                return np.nan
+        except Exception:
+            return np.nan
+        return row.get("density_earth")
+
+    df["density_earth"] = df.apply(clean_density, axis=1)
+    return df[[
         "planet_id", "planet_name", "discovery_method",
         "radius_earth", "density_earth", "period_days",
         "eq_temperature_k", "semi_major_axis_au"
-    ])
+    ]]
 
 
 # ── Imputation ──────────────────────────────────────────────────────────────

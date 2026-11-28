@@ -50,6 +50,7 @@ import math
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, NamedTuple, Optional, Tuple, Union
 import numpy as np
+from modules.utils import val_or_none_if_limit
 
 # Nominal Solar constants (IAU 2015 Resolution B3 / Prsa et al. 2016)
 T_SUN_K = 5778.0           # Nominal solar effective temperature in Kelvin
@@ -189,6 +190,7 @@ class HabitableZoneAssessment:
     is_conditional_probability: bool = False
     domain_crossing_heuristic_threshold: float = 0.10
     sampling_assumptions: Dict[str, Any] = field(default_factory=dict)
+    fixed_inputs: List[str] = field(default_factory=list)
 
     # Planetary mass reference context
     reference_mass_earth: float = 1.0
@@ -242,6 +244,9 @@ def resolve_stellar_luminosity(
     luminosity_err: Optional[float] = None,
     radius_err: Optional[float] = None,
     teff_err: Optional[float] = None,
+    luminosity_lim: Optional[int] = None,
+    radius_lim: Optional[int] = None,
+    teff_lim: Optional[int] = None,
 ) -> StellarLuminosityResult:
     """
     Determines stellar luminosity with strict provenance:
@@ -249,8 +254,14 @@ def resolve_stellar_luminosity(
     2. If supplied log10(L/L_sun) -> 10^lum_log -> "catalog"
     3. If radius and Teff are valid -> derived via Stefan-Boltzmann -> "derived"
     4. Otherwise -> "unavailable" (never defaults to solar 1.0).
+    Non-zero limit flags cause values to be treated as missing.
     """
     warnings: List[str] = []
+
+    luminosity_solar = val_or_none_if_limit(luminosity_solar, luminosity_lim)
+    luminosity_log10 = val_or_none_if_limit(luminosity_log10, luminosity_lim)
+    radius_solar = val_or_none_if_limit(radius_solar, radius_lim)
+    teff_k = val_or_none_if_limit(teff_k, teff_lim)
 
     # 1. Direct linear luminosity
     if luminosity_solar is not None and luminosity_solar > 0:
@@ -459,6 +470,11 @@ def assess_habitable_zone(
     radius_err: Optional[float] = None,
     teff_err: Optional[float] = None,
     eccentricity_err: Optional[float] = None,
+    semi_major_axis_lim: Optional[int] = None,
+    luminosity_lim: Optional[int] = None,
+    radius_lim: Optional[int] = None,
+    teff_lim: Optional[int] = None,
+    eccentricity_lim: Optional[int] = None,
     n_mc_samples: int = 2000,
     random_seed: Optional[int] = 42,
 ) -> HabitableZoneAssessment:
@@ -470,6 +486,7 @@ def assess_habitable_zone(
     - Performs correlated Monte Carlo uncertainty propagation when observational errors exist
     - Prevents arbitrary midpoint/distance scoring rewards
     - Tracks and reports model domain crossings (>10% invalid draws invalidates probability)
+    - Non-zero limit flags cause corresponding physical parameters to be treated as missing
     """
     warnings: List[str] = []
     scientific_notes: List[str] = [
@@ -477,6 +494,13 @@ def assess_habitable_zone(
         "could theoretically exist; it does not confirm habitability, atmosphere presence, or surface water.",
         "Primary classification uses annual orbit-averaged stellar flux <S_eff> = L_* / (a^2 * sqrt(1 - e^2)).",
     ]
+
+    semi_major_axis_au = val_or_none_if_limit(semi_major_axis_au, semi_major_axis_lim)
+    luminosity_solar = val_or_none_if_limit(luminosity_solar, luminosity_lim)
+    luminosity_log10 = val_or_none_if_limit(luminosity_log10, luminosity_lim)
+    radius_solar = val_or_none_if_limit(radius_solar, radius_lim)
+    teff_k = val_or_none_if_limit(teff_k, teff_lim)
+    eccentricity = val_or_none_if_limit(eccentricity, eccentricity_lim)
 
     # 1. Resolve stellar luminosity
     lum_res = resolve_stellar_luminosity(
@@ -487,6 +511,9 @@ def assess_habitable_zone(
         luminosity_err=luminosity_err,
         radius_err=radius_err,
         teff_err=teff_err,
+        luminosity_lim=luminosity_lim,
+        radius_lim=radius_lim,
+        teff_lim=teff_lim,
     )
     warnings.extend(lum_res.warnings)
 
@@ -583,6 +610,22 @@ def assess_habitable_zone(
     has_teff_unc = teff_err is not None and teff_err > 0
     has_rad_unc = radius_err is not None and radius_err > 0
     has_ecc_unc = eccentricity_err is not None and eccentricity_err > 0
+
+    fixed_inputs = []
+    if semi_major_axis_au is not None and not has_orbit_unc:
+        fixed_inputs.append("semi_major_axis")
+    if flux_res.eccentricity is not None and not has_ecc_unc:
+        fixed_inputs.append("eccentricity")
+    if lum_source == "derived":
+        if radius_solar is not None and not has_rad_unc:
+            fixed_inputs.append("radius_solar")
+        if teff_k is not None and not has_teff_unc:
+            fixed_inputs.append("teff")
+    else:
+        if lum_val is not None and not has_lum_unc:
+            fixed_inputs.append("luminosity")
+        if teff_k is not None and not has_teff_unc:
+            fixed_inputs.append("teff")
 
     can_mc = (
         s_avg is not None
@@ -730,6 +773,7 @@ def assess_habitable_zone(
         is_conditional_probability=is_conditional_probability,
         domain_crossing_heuristic_threshold=domain_crossing_threshold,
         sampling_assumptions=sampling_assumptions,
+        fixed_inputs=fixed_inputs,
         boundaries=boundaries_dict,
         warnings=warnings,
         scientific_notes=scientific_notes,

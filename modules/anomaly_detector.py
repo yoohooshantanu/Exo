@@ -166,12 +166,21 @@ def fetch_planet_data(session):
         SELECT
             p.planet_id, p.planet_name, p.discovery_method,
             MAX(CASE WHEN pp.param_name='radius_earth'      THEN pp.value END) AS radius_earth,
+            MAX(CASE WHEN pp.param_name='radius_earth'      THEN pp.is_imputed::int END) AS is_radius_imputed,
+            MAX(CASE WHEN pp.param_name='radius_earth'      THEN (pp.raw_source->>'limit_flag')::int END) AS radius_earth_lim,
             MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.value END) AS mass_earth,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.is_imputed::int END) AS is_imputed,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN (pp.raw_source->>'limit_flag')::int END) AS mass_earth_lim,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.raw_source::text END) AS mass_raw_source,
             MAX(CASE WHEN pp.param_name='density_earth'     THEN pp.value END) AS density_earth,
             MAX(CASE WHEN pp.param_name='eccentricity'      THEN pp.value END) AS eccentricity,
+            MAX(CASE WHEN pp.param_name='eccentricity'      THEN (pp.raw_source->>'limit_flag')::int END) AS eccentricity_lim,
             MAX(CASE WHEN pp.param_name='period_days'       THEN pp.value END) AS period_days,
+            MAX(CASE WHEN pp.param_name='period_days'       THEN (pp.raw_source->>'limit_flag')::int END) AS period_days_lim,
             MAX(CASE WHEN pp.param_name='eq_temperature_k'  THEN pp.value END) AS eq_temperature_k,
-            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS semi_major_axis_au
+            MAX(CASE WHEN pp.param_name='eq_temperature_k'  THEN (pp.raw_source->>'limit_flag')::int END) AS eq_temperature_lim,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS semi_major_axis_au,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN (pp.raw_source->>'limit_flag')::int END) AS semi_major_axis_lim
         FROM planets p
         LEFT JOIN planet_parameters pp
             ON pp.planet_id=p.planet_id AND pp.is_default=true AND pp.valid_to IS NULL
@@ -180,8 +189,12 @@ def fetch_planet_data(session):
     """)).fetchall()
     return pd.DataFrame(rows, columns=[
         "planet_id", "planet_name", "discovery_method",
-        "radius_earth", "mass_earth", "density_earth",
-        "eccentricity", "period_days", "eq_temperature_k", "semi_major_axis_au"
+        "radius_earth", "is_radius_imputed", "radius_earth_lim",
+        "mass_earth", "is_imputed", "mass_earth_lim", "mass_raw_source", "density_earth",
+        "eccentricity", "eccentricity_lim",
+        "period_days", "period_days_lim",
+        "eq_temperature_k", "eq_temperature_lim",
+        "semi_major_axis_au", "semi_major_axis_lim"
     ])
 
 
@@ -290,8 +303,33 @@ RADIUS_BINS = [
 ]
 
 def detect_density_outliers(df, threshold=3.0):
-    """Flag planets whose density deviates >3 sigma from their type group mean."""
-    subset = df.dropna(subset=["density_earth", "radius_earth"])
+    """Flag planets whose density deviates >3 sigma from their type group mean.
+    Excludes planets with imputed mass (M-R relationship), minimum mass (Msini),
+    or unknown provenance to avoid circular or false-positive outlier flags."""
+    subset = df.dropna(subset=["density_earth", "radius_earth"]).copy()
+
+    # Filter out imputed M-R mass, calculated radius, limits, Msini, and unknown provenance
+    def is_eligible_density(row):
+        if bool(row.get("is_imputed")) or bool(row.get("is_radius_imputed")):
+            return False
+        if row.get("mass_earth_lim") not in (0, None, "0") or row.get("radius_earth_lim") not in (0, None, "0"):
+            return False
+        raw_src = row.get("mass_raw_source")
+        if not raw_src:
+            return False
+        import json
+        try:
+            data = json.loads(raw_src) if isinstance(raw_src, str) else raw_src
+            if data.get("is_minimum_mass"):
+                return False
+            prov = data.get("pl_bmassprov")
+            if prov not in ("Mass", "Msin(i)/sin(i)"):
+                return False
+        except Exception:
+            return False
+        return True
+
+    subset = subset[subset.apply(is_eligible_density, axis=1)]
 
     # Assign type bins
     def get_type(r):

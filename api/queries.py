@@ -37,6 +37,9 @@ SELECT
     hs.composite_score,
     hs.composite_score_iqr,
     hs.is_imputed,
+    (hs.input_snapshot->>'is_radius_imputed')::boolean AS is_radius_imputed,
+    (hs.input_snapshot->>'mass_estimated_for_esi')::boolean AS mass_estimated_for_esi,
+    hs.input_snapshot->>'radius_provenance' AS radius_provenance,
     hs.hz_score,
     tc.cluster_name,
     MAX((hs.input_snapshot->'hz_assessment'->>'incident_stellar_flux')::float) AS incident_stellar_flux,
@@ -113,6 +116,9 @@ SELECT
     hs.composite_score,
     hs.composite_score_iqr,
     hs.is_imputed,
+    (hs.input_snapshot->>'is_radius_imputed')::boolean AS is_radius_imputed,
+    (hs.input_snapshot->>'mass_estimated_for_esi')::boolean AS mass_estimated_for_esi,
+    hs.input_snapshot->>'radius_provenance' AS radius_provenance,
     (hs.input_snapshot->'hz_assessment'->>'incident_stellar_flux')::float AS incident_stellar_flux,
     (hs.input_snapshot->'hz_assessment'->>'incident_stellar_flux_err')::float AS incident_stellar_flux_err,
     (hs.input_snapshot->'hz_assessment'->>'flux_at_semi_major_axis')::float AS flux_at_semi_major_axis,
@@ -139,7 +145,7 @@ SELECT
     hs.input_snapshot->'hz_assessment'->'scientific_notes' AS hz_scientific_notes,
     MAX(CASE WHEN sp.param_name = 'teff_best_k' THEN sp.value END) AS teff_best_k,
     MAX(CASE WHEN sp.param_name = 'radius_solar' THEN sp.value END) AS radius_solar,
-    MAX(CASE WHEN sp.param_name = 'luminosity_solar' THEN sp.value END) AS star_luminosity_solar
+    MAX(CASE WHEN sp.param_name = 'log10_luminosity_solar' THEN sp.value END) AS star_luminosity_solar
 FROM planets p
 JOIN stars s ON p.star_id = s.star_id
 LEFT JOIN planet_parameters pp
@@ -222,6 +228,9 @@ SELECT
     mvs.characterization_index,
     hs.composite_score_iqr,
     hs.is_imputed,
+    (hs.input_snapshot->>'is_radius_imputed')::boolean AS is_radius_imputed,
+    (hs.input_snapshot->>'mass_estimated_for_esi')::boolean AS mass_estimated_for_esi,
+    hs.input_snapshot->>'radius_provenance' AS radius_provenance,
     (hs.input_snapshot->'hz_assessment'->>'incident_stellar_flux')::float AS incident_stellar_flux,
     (hs.input_snapshot->'hz_assessment'->>'incident_stellar_flux_err')::float AS incident_stellar_flux_err,
     (hs.input_snapshot->'hz_assessment'->>'flux_at_semi_major_axis')::float AS flux_at_semi_major_axis,
@@ -248,7 +257,7 @@ SELECT
     hs.input_snapshot->'hz_assessment'->'scientific_notes' AS hz_scientific_notes,
     MAX(CASE WHEN sp.param_name = 'teff_best_k' THEN sp.value END) AS teff_best_k,
     MAX(CASE WHEN sp.param_name = 'radius_solar' THEN sp.value END) AS radius_solar,
-    MAX(CASE WHEN sp.param_name = 'luminosity_solar' THEN sp.value END) AS star_luminosity_solar
+    MAX(CASE WHEN sp.param_name = 'log10_luminosity_solar' THEN sp.value END) AS star_luminosity_solar
 FROM planets p
 JOIN stars s ON p.star_id = s.star_id
 LEFT JOIN planet_parameters pp

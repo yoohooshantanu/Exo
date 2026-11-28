@@ -11,6 +11,9 @@ export interface PlanetListItem {
   composite_score?: number
   composite_score_iqr?: number
   is_imputed?: boolean
+  is_radius_imputed?: boolean
+  mass_estimated_for_esi?: boolean
+  radius_provenance?: string
   hz_score?: number
   cluster_name?: string
   incident_stellar_flux?: number
@@ -28,6 +31,9 @@ export interface ProfileHabitability {
   composite_score?: number
   composite_score_iqr?: number
   is_imputed?: boolean
+  is_radius_imputed?: boolean
+  mass_estimated_for_esi?: boolean
+  radius_provenance?: string
   similarity_score?: number
   hz_score?: number
   teq_score?: number
