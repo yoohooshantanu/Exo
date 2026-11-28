@@ -34,6 +34,7 @@ from modules.retrieval_reproducibility import (
 )
 
 from dotenv import load_dotenv
+from modules.utils import val_or_none_if_limit
 
 try:
     from platon.retriever import CombinedRetriever
@@ -67,10 +68,19 @@ def resolve_retrieval_physical_parameters(
     eq_temperature_k: Optional[float] = None,
     semi_major_axis_au: Optional[float] = None,
     luminosity_solar: Optional[float] = None,
+    log10_luminosity_solar: Optional[float] = None,
+    radius_earth_lim: Optional[int] = None,
+    mass_earth_lim: Optional[int] = None,
+    radius_solar_lim: Optional[int] = None,
+    teff_lim: Optional[int] = None,
+    eq_temperature_lim: Optional[int] = None,
+    semi_major_axis_lim: Optional[int] = None,
+    luminosity_lim: Optional[int] = None,
 ) -> Tuple[Optional[Dict[str, float]], List[str], Dict[str, str]]:
     """
     Validates and resolves physical parameters required for PLATON atmospheric retrieval.
     Never silently substitutes default values (e.g. 5000 K or 1000 K).
+    Values with non-zero limit flags are treated as missing (None).
     
     Derivation rules:
     - Teff: Used if provided, positive, and finite. If missing, derived via Stefan-Boltzmann
@@ -84,6 +94,15 @@ def resolve_retrieval_physical_parameters(
     """
     missing: List[str] = []
     provenance: Dict[str, str] = {}
+
+    radius_earth = val_or_none_if_limit(radius_earth, radius_earth_lim)
+    mass_earth = val_or_none_if_limit(mass_earth, mass_earth_lim)
+    radius_solar = val_or_none_if_limit(radius_solar, radius_solar_lim)
+    teff_best_k = val_or_none_if_limit(teff_best_k, teff_lim)
+    eq_temperature_k = val_or_none_if_limit(eq_temperature_k, eq_temperature_lim)
+    semi_major_axis_au = val_or_none_if_limit(semi_major_axis_au, semi_major_axis_lim)
+    luminosity_solar = val_or_none_if_limit(luminosity_solar, luminosity_lim)
+    log10_luminosity_solar = val_or_none_if_limit(log10_luminosity_solar, luminosity_lim)
 
     def is_valid_num(val: Any) -> bool:
         if val is None:
@@ -123,9 +142,15 @@ def resolve_retrieval_physical_parameters(
     if is_valid_num(teff_best_k):
         teff = float(teff_best_k)
         provenance["teff_k"] = "catalog"
-    elif is_valid_num(radius_solar) and is_valid_num(luminosity_solar):
-        # Derive via Stefan-Boltzmann: Teff = 5778 * (L_* / R_*^2)^(1/4)
-        derived_teff = 5778.0 * ((float(luminosity_solar) / (float(radius_solar) ** 2.0)) ** 0.25)
+    elif is_valid_num(radius_solar) and (is_valid_num(log10_luminosity_solar) or is_valid_num(luminosity_solar)):
+        # Stefan-Boltzmann: Teff = 5778 * (L_* / R_*^2)^(1/4)
+        if is_valid_num(log10_luminosity_solar):
+            # Convert stored log10(L/L_sun) to linear L/L_sun = 10^log10(L)
+            linear_lum = 10.0 ** float(log10_luminosity_solar)
+        else:
+            # Direct linear solar luminosity
+            linear_lum = float(luminosity_solar)
+        derived_teff = 5778.0 * ((linear_lum / (float(radius_solar) ** 2.0)) ** 0.25)
         if derived_teff > 0 and not math.isnan(derived_teff):
             teff = float(derived_teff)
             provenance["teff_k"] = "derived_stefan_boltzmann"
@@ -231,7 +256,7 @@ def run_platon_retrieval(
                    MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) as sma_au,
                    MAX(CASE WHEN sp.param_name='radius_solar' THEN sp.value END) as r_s,
                    MAX(CASE WHEN sp.param_name='teff_best_k' THEN sp.value END) as teff,
-                   MAX(CASE WHEN sp.param_name='luminosity_solar' THEN sp.value END) as lum_s
+                   MAX(CASE WHEN sp.param_name='log10_luminosity_solar' THEN sp.value END) as lum_s
             FROM planets p
             JOIN stars s ON p.star_id = s.star_id
             LEFT JOIN planet_parameters pp ON pp.planet_id=p.planet_id AND pp.is_default=true
@@ -251,7 +276,7 @@ def run_platon_retrieval(
             teff_best_k=phys_row.teff,
             eq_temperature_k=phys_row.teq,
             semi_major_axis_au=phys_row.sma_au,
-            luminosity_solar=phys_row.lum_s,
+            log10_luminosity_solar=phys_row.lum_s,
         )
 
         if not resolved_params:

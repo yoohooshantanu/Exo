@@ -355,6 +355,6 @@ class TestPRocky:
         # LHS 1140 b: Rp = 1.73, Mp = 5.6 -> dense terrestrial/ocean world
         assert p_rocky(1.73, 5.6) >= 0.90
 
-    def test_none_returns_zero(self):
-        assert p_rocky(None) == 0.0
+    def test_none_returns_unknown(self):
+        assert p_rocky(None) == "unknown"
 

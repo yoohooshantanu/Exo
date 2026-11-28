@@ -1,0 +1,17 @@
+{
+  "original": {
+    "retrieval_id": "0610e9c7-e600-4174-91d5-b02569105043"
+  },
+  "replay": {
+    "retrieval_id": "7f28460b-9565-4aac-b07a-cf9d667ede3e"
+  },
+  "classification": "bitwise_replay_verified",
+  "sample_comparison": {
+    "bitwise_equal": true,
+    "max_diff": 0.0,
+    "same_shape": true
+  },
+  "evidence_comparison": {
+    "diff": 0.0
+  }
+}

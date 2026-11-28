@@ -1,0 +1,27 @@
+{
+  "retrieval_id": "9daa7eba-c779-4def-8a85-967e2757dec5",
+  "planet_name": "WASP-39 b",
+  "chemical_species": [
+    "H2O"
+  ],
+  "priors": {
+    "Rp": {
+      "distribution": "uniform",
+      "bounds": [
+        0.5,
+        2.0
+      ]
+    }
+  },
+  "sampler": {
+    "random_seed": 42
+  },
+  "opacity_provenance": {},
+  "convergence": {
+    "converged": false,
+    "evidence_err": 0.5070442229194846,
+    "effective_sample_size": 45.0,
+    "n_samples": 391,
+    "warnings": []
+  }
+}

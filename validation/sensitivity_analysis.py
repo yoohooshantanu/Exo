@@ -40,7 +40,7 @@ def run_sensitivity_analysis(session, n_planets=50, n_draws=200, seed=42):
             MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS semi_major_axis_au,
             MAX(CASE WHEN pp.param_name='eccentricity' THEN pp.value END) AS eccentricity,
             MAX(CASE WHEN sp.param_name='teff_best_k' THEN sp.value END) AS teff_best_k,
-            MAX(CASE WHEN sp.param_name='luminosity_solar' THEN sp.value END) AS luminosity_solar,
+            MAX(CASE WHEN sp.param_name='log10_luminosity_solar' THEN sp.value END) AS luminosity_solar,
             MAX(CASE WHEN sp.param_name='mass_solar' THEN sp.value END) AS mass_solar,
             MAX(CASE WHEN sp.param_name='age_gaia_gyr' THEN sp.value END) AS age_gaia_gyr,
             MAX(CASE WHEN sp.param_name='age_nasa_gyr' THEN sp.value END) AS age_nasa_gyr

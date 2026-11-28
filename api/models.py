@@ -53,6 +53,9 @@ class PlanetListItem(BaseModel):
     composite_score: Optional[float]
     composite_score_iqr: Optional[float] = None
     is_imputed: Optional[bool] = False
+    is_radius_imputed: Optional[bool] = False
+    radius_provenance: Optional[str] = None
+    mass_estimated_for_esi: Optional[bool] = False
     discovery_score: Optional[float]
     observability_index: Optional[float] = None
     physical_triage_index: Optional[float] = None
@@ -72,6 +75,9 @@ class ProfileHabitability(BaseModel):
     composite_score: Optional[float]
     composite_score_iqr: Optional[float] = None
     is_imputed: Optional[bool] = False
+    is_radius_imputed: Optional[bool] = False
+    radius_provenance: Optional[str] = None
+    mass_estimated_for_esi: Optional[bool] = False
     similarity_score: Optional[float]
     hz_score: Optional[float]
     teq_score: Optional[float]

@@ -514,24 +514,25 @@ class TestReconciliationAndRegressionCoverage:
         import json
         from pathlib import Path
 
-        post_file = Path("outputs/retrievals/posterior_443bf64f-277e-4672-b9eb-c6f2964ea872.json")
-        if post_file.exists():
-            with open(post_file, "r", encoding="utf-8") as f:
-                data = json.load(f)
+        fixtures_file = Path(__file__).resolve().parent / "fixtures" / "retrievals" / "posterior_443bf64f-277e-4672-b9eb-c6f2964ea872.json"
+        post_file = fixtures_file if fixtures_file.exists() else Path("outputs/retrievals/posterior_443bf64f-277e-4672-b9eb-c6f2964ea872.json")
+        assert post_file.exists(), f"Posterior fixture missing: {post_file}"
+        with open(post_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
 
-            # Best-fit temperature is ~1200.28 K
-            best_fit_t = data["best_fit"]["T"]
-            assert np.isclose(best_fit_t, 1200.2788, atol=1e-2)
+        # Best-fit temperature is ~1200.28 K
+        best_fit_t = data["best_fit"]["T"]
+        assert np.isclose(best_fit_t, 1200.2788, atol=1e-2)
 
-            # Median temperature is ~1201.05 K
-            median_t = data["summary_statistics"]["T"]["median"]
-            assert np.isclose(median_t, 1201.0539, atol=1e-2)
+        # Median temperature is ~1201.05 K
+        median_t = data["summary_statistics"]["T"]["median"]
+        assert np.isclose(median_t, 1201.0539, atol=1e-2)
 
-            # Confirm 1032 K was an individual sample in the samples array
-            samples = data["samples"]
-            t_samples = [s[1] for s in samples]
-            # Check that at least one sample is close to 1032.22 K
-            assert any(np.isclose(s_t, 1032.22, atol=0.5) for s_t in t_samples)
+        # Confirm 1032 K was an individual sample in the samples array
+        samples = data["samples"]
+        t_samples = [s[1] for s in samples]
+        # Check that at least one sample is close to 1032.22 K
+        assert any(np.isclose(s_t, 1032.22, atol=0.5) for s_t in t_samples)
 
     def test_forward_model_arguments_captured_during_likelihood_evaluation(self):
         """Captures the exact arguments passed to compute_depths during a live _ln_like
@@ -642,7 +643,8 @@ class TestReconciliationAndRegressionCoverage:
         import json
         from pathlib import Path
 
-        out_dir = Path("outputs/retrievals")
+        fixtures_dir = Path(__file__).resolve().parent / "fixtures" / "retrievals"
+        out_dir = fixtures_dir if fixtures_dir.is_dir() else Path("outputs/retrievals")
         expected_records = {
             "443bf64f-277e-4672-b9eb-c6f2964ea872": {
                 "n_samples": 398,
@@ -694,15 +696,17 @@ class TestReconciliationAndRegressionCoverage:
         all_sample_counts = []
         for rid, exp in expected_records.items():
             post_path = out_dir / f"posterior_{rid}.json"
-            if post_path.exists():
-                with open(post_path, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                n_samples = len(data["samples"])
-                all_sample_counts.append(n_samples)
-                assert n_samples == exp["n_samples"], f"Sample count mismatch for {rid}: expected {exp['n_samples']}, got {n_samples}"
-                assert np.isclose(data["evidence_ln_z"], exp["evidence_ln_z"]), f"Evidence mismatch for {rid}"
-                assert np.isclose(data["evidence_err"], exp["evidence_err"]), f"Evidence error mismatch for {rid}"
-                assert data["reproducibility_status"] == exp["status"]
+            if not post_path.exists():
+                post_path = Path("outputs/retrievals") / f"posterior_{rid}.json"
+            assert post_path.exists(), f"Posterior fixture missing for {rid}: {post_path}"
+            with open(post_path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            n_samples = len(data["samples"])
+            all_sample_counts.append(n_samples)
+            assert n_samples == exp["n_samples"], f"Sample count mismatch for {rid}: expected {exp['n_samples']}, got {n_samples}"
+            assert np.isclose(data["evidence_ln_z"], exp["evidence_ln_z"]), f"Evidence mismatch for {rid}"
+            assert np.isclose(data["evidence_err"], exp["evidence_err"]), f"Evidence error mismatch for {rid}"
+            assert data["reproducibility_status"] == exp["status"]
 
         # 680 never appears as a sample count in any historical retrieval
         assert 680 not in all_sample_counts, "Sample count 680 unexpectedly exists!"

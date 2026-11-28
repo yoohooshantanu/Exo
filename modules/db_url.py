@@ -2,6 +2,29 @@
 from __future__ import annotations
 
 import os
+from urllib.parse import urlparse
+
+
+def assert_local_test_db(conn_or_url: str | None = None) -> None:
+    """
+    Enforce local test database safety check only when explicitly requested
+    via the EXO_REQUIRE_LOCAL_DB=1 environment variable.
+    When unset or 0, normal operation (production, staging, CI) is permitted.
+    """
+    require_local = os.environ.get("EXO_REQUIRE_LOCAL_DB", "").strip().lower() in ("1", "true", "yes", "on")
+    if not require_local:
+        return
+
+    raw = conn_or_url or get_database_url()
+    parsed = urlparse(raw)
+    host = parsed.hostname or ""
+    # Strip brackets for IPv6 if present
+    host = host.strip("[]")
+    if host not in ("localhost", "127.0.0.1", "::1"):
+        raise RuntimeError(
+            f"REFUSING TO RUN: Target database host '{host}' is not a local database. "
+            f"Expected localhost / 127.0.0.1 / ::1 when EXO_REQUIRE_LOCAL_DB=1 is set."
+        )
 
 
 def get_database_url() -> str:

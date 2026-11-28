@@ -55,6 +55,10 @@ data/
 *.sqlite3
 *.parquet
 *.tbl
+schema_dump.sql
+exo_dump.sql
+db_dump.sql
+backup.sql
 
 # IDEs and Editors
 .vscode/

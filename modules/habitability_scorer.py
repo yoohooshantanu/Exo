@@ -41,7 +41,7 @@ engine       = create_sync_engine()
 Session      = sessionmaker(bind=engine)
 
 from modules.config import HABITABILITY_MODEL_VERSION as MODEL_VERSION
-from modules.utils import nv
+from modules.utils import nv, val_or_none_if_limit
 from modules.habitable_zone import assess_habitable_zone, resolve_stellar_luminosity
 SIMILARITY_WEIGHT   = 0.70
 SAFETY_WEIGHT       = 0.30
@@ -99,31 +99,62 @@ def new_id(): return str(uuid.uuid4())
 def now_utc(): return datetime.now(timezone.utc)
 
 
-def p_rocky(radius_earth, mass_earth=None) -> float:
+def p_rocky(radius_earth, mass_earth=None, is_minimum_mass: bool = False,
+            is_imputed: bool = False, is_radius_imputed: bool = False,
+            mass_is_limit: bool = False, radius_is_limit: bool = False) -> float:
     """
     Physical Terrestrial Surface Gate P_rocky(R_p, M_p).
     Grounding: Fulton et al. (2017) radius valley, Rogers (2015), Zeng et al. (2019).
     Continuous logistic transition bounded to max 0.95 (Earth baseline).
     When bulk density rho is measured:
-      - Dense rocky planets (rho >= 0.8 Earth) shift the transition midpoint out to ~1.85 R_earth.
+      - Dense rocky planets (rho >= 0.8 Earth) shift the transition midpoint out to ~1.95 R_earth.
       - Low-density gas-enveloped planets (rho < 0.5) shift midpoint down to ~1.50 R_earth.
-    Avoids step discontinuities at boundary thresholds.
+    
+    Provenance rules:
+      - Limit values (mass_is_limit or radius_is_limit): treated as unmeasured (None).
+        Estimates must NEVER be built from a limit value.
+      - M-R imputed mass (is_imputed=True) or unknown provenance is not a measurement:
+        fallback strictly to radius only.
+      - Calculated radius (is_radius_imputed=True): radius is an estimate from mass, so no
+        density, rocky boost, or gas penalty can be derived from it.
+      - Radius fallback from mass: allowed only if mass is measured (not a limit, not imputed)
+        and radius is missing (not a limit). An estimated radius must NEVER trigger the rocky
+        boost (1.95) or gas penalty (1.50); baseline midpoint 1.80 is strictly preserved.
+      - Msini minimum mass (is_minimum_mass=True):
+          * High minimum density (rho_min >= 0.8): since true mass >= Msini, true density >= 0.8,
+            so safely triggers the high-density rocky boost (midpoint = 1.95).
+          * Low minimum density (rho_min < 0.5): true mass and density could be higher (i < 90 deg),
+            so must NOT trigger the gas penalty. Keeps baseline midpoint = 1.80.
     """
-    r = nv(radius_earth)
-    m = nv(mass_earth)
-    if r is None and m is not None and m > 0:
+    r = val_or_none_if_limit(radius_earth, 1 if radius_is_limit else 0)
+    m = val_or_none_if_limit(mass_earth, 1 if mass_is_limit else 0)
+
+    # If mass is imputed (M-R relation or unknown provenance), treat as unmeasured
+    if is_imputed:
+        m = None
+
+    radius_estimated = False
+    if r is None and not radius_is_limit and m is not None and m > 0:
         r = m ** (1.0 / 3.5)
+        radius_estimated = True
+
     if r is None or r <= 0:
-        return 0.0
+        return "unknown"
     
     midpoint = 1.80
     width = 0.12
-    if m is not None and m > 0 and r > 0:
+    # Density adjustment requires empirical measurements for BOTH mass and radius:
+    # neither can be estimated from the other, neither can be imputed, neither can be a limit
+    if (m is not None and m > 0 and r > 0 and
+            not is_imputed and not is_radius_imputed and not radius_estimated and
+            not mass_is_limit and not radius_is_limit):
         rho = m / (r ** 3)
         if rho >= 0.8:
+            # Conclusive for true mass and minimum mass
             midpoint = 1.95
             width = 0.10
-        elif rho < 0.5:
+        elif rho < 0.5 and not is_minimum_mass:
+            # Low density gas penalty only valid for true mass, NEVER for minimum mass
             midpoint = 1.50
             width = 0.08
 
@@ -218,7 +249,9 @@ def score_radius(rad): return esi_component(rad,  1.0, ESI_EXPONENTS["radius"])
 def score_mass(mass):  return esi_component(mass, 1.0, 0.6302)  # Schulze-Makuch et al. 2011 Table 1; kept for DB display, NOT used in compute_similarity_esi
 
 
-def compute_similarity_esi(radius, mass, teq):
+def compute_similarity_esi(radius, mass, teq, is_imputed: bool = False,
+                           is_radius_imputed: bool = False,
+                           mass_is_limit: bool = False, radius_is_limit: bool = False):
     """
     Earth Similarity Index — geometric mean with w_i/n.
     Matches exact UPR / Schulze-Makuch et al. 2011 methodology.
@@ -231,16 +264,26 @@ def compute_similarity_esi(radius, mass, teq):
       - bulk_density (w=1.07)
       - escape_velocity (w=0.70)
       - surface_temp (w=5.58, ref=288K)
+    
+    Provenance rules:
+      - Limit values: treated as missing (not empirical measurements).
+      - If mass is missing, imputed or a limit: estimate it from radius for the similarity score only
+        (m = r^3.5 if r <= 1.5 else r^2.06) to preserve the 4-term ESI exponent normalization
+        (Schulze-Makuch et al. 2011 empirical scaling).
+      - Estimates must NEVER be built from a limit value: if radius is missing or a limit,
+        no mass estimate is built.
     """
-    r = nv(radius)
-    m = nv(mass)
+    r = val_or_none_if_limit(radius, 1 if radius_is_limit else 0)
+    m = val_or_none_if_limit(mass, 1 if mass_is_limit else 0)
     t = nv(teq)
 
-    # Standard UPR / Schulze-Makuch et al. 2011 empirical scaling:
-    # When mass is unmeasured, impute mass from radius using standard empirical mass-radius relations
-    # so that the 4-component ESI exponent normalization (w_i / 4) remains invariant
-    # and does not artificially double the thermal penalty (fixing the 0.850 -> 0.759 drop).
-    if m is None and r is not None and r > 0:
+    # Mass is empirical only if measured, not imputed, not a limit
+    mass_is_empirical = (m is not None and m > 0 and not is_imputed and not mass_is_limit)
+    radius_is_valid = (r is not None and r > 0 and not radius_is_limit)
+
+    # When mass is unmeasured, imputed, or a limit, estimate mass from radius
+    # for similarity score only, provided radius is valid and not a limit
+    if not mass_is_empirical and radius_is_valid:
         m = (r ** 3.5) if r <= 1.5 else (r ** 2.06)
 
     available = []
@@ -262,7 +305,6 @@ def compute_similarity_esi(radius, mass, teq):
             available.append((raw, ESI_EXPONENTS["escape_velocity"]))
 
     if t is not None and t > 0:
-        # Schulze-Makuch 2011 compares against 288K (Earth surface temp), but pipeline uses TEQ_REF_K (255K) as a proxy
         raw = 1.0 - abs(t - TEQ_REF_K) / (t + TEQ_REF_K)
         if raw > 0:
             available.append((raw, ESI_EXPONENTS["surface_temp"]))
@@ -295,19 +337,27 @@ def compute_mass_loss(teq, radius_earth, mass_earth, t_gyr, t_sat_gyr):
     delta_m = (0.1 * math.pi * (rp ** 3) * u_xuv) / (6.6743e-11 * mp)
     return delta_m
 
-def score_xuv_escape(teq, teff, radius_earth, mass_earth, age_gyr):
+def score_xuv_escape(teq, teff, radius_earth, mass_earth, age_gyr,
+                     mass_is_limit: bool = False, radius_is_limit: bool = False,
+                     is_mass_imputed: bool = False, is_radius_imputed: bool = False):
     # Classification: TRIAGE HEURISTIC (Luger & Barnes physics, but unfitted mapping)
     # WARNING: The log_ratio mapping anchors [1, 6] are not fitted to atmospheric data.
     # CAVEAT: For imputation-dominated planets (no measured mass, m = r**3), 
     # R^3/M collapses to 1, causing the metric to degenerate to f(Teq, Teff).
-    teq = nv(teq); teff = nv(teff); r = nv(radius_earth); m = nv(mass_earth); age = nv(age_gyr)
+    teq = nv(teq); teff = nv(teff); age = nv(age_gyr)
+    r = val_or_none_if_limit(radius_earth, 1 if radius_is_limit else 0)
+    m = val_or_none_if_limit(mass_earth, 1 if mass_is_limit else 0)
+    if is_mass_imputed:
+        m = None
+
     if teq is None or teff is None:
         return None
         
     # Imputation fallback if missing radius or mass
-    if m is None and r is not None:
+    # Estimates must NEVER be built from a limit value!
+    if m is None and r is not None and not radius_is_limit:
         m = r ** 3
-    elif r is None and m is not None:
+    elif r is None and m is not None and not mass_is_limit:
         r = m ** (1/3)
     elif m is None and r is None:
         return None
@@ -447,39 +497,86 @@ def weighted_average(scores: dict, weights: dict) -> float | None:
     return float(min(1.0, max(0.0, wsum / total_w)))
 
 
-def _compute_score_planet(row: pd.Series) -> dict:
-    a_au     = nv(row.get("semi_major_axis_au"))
-    lum_log  = nv(row.get("luminosity_solar"))
-    rad_star = nv(row.get("radius_solar"))
-    period   = nv(row.get("period_days"))
-    mstar    = nv(row.get("mass_solar"))
-    teff     = nv(row.get("teff_best_k"))
-    ecc      = nv(row.get("eccentricity"))
-    rade     = nv(row.get("radius_earth"))
-    masse    = nv(row.get("mass_earth"))
-    teq      = nv(row.get("eq_temperature_k")) or derive_teq(a_au, lum_log, rad_star, teff)
-    age      = nv(row.get("age_gaia_gyr")) or nv(row.get("age_nasa_gyr"))
+def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
+    semi_major_axis_lim = row.get("semi_major_axis_lim")
+    period_days_lim = row.get("period_days_lim")
+    eccentricity_lim = row.get("eccentricity_lim")
+    radius_earth_lim = row.get("radius_earth_lim")
+    mass_earth_lim = row.get("mass_earth_lim")
+    eq_temperature_lim = row.get("eq_temperature_lim")
+    teff_lim = row.get("teff_lim")
+    luminosity_solar_lim = row.get("luminosity_solar_lim")
+    radius_solar_lim = row.get("radius_solar_lim")
+    mass_solar_lim = row.get("mass_solar_lim")
+    age_nasa_lim = row.get("age_nasa_lim")
 
-    # Full Kopparapu habitable-zone assessment (including eccentricity)
-    a_err = nv(row.get("semi_major_axis_err"))
-    lum_err = nv(row.get("luminosity_solar_err"))
-    rad_star_err = nv(row.get("radius_solar_err"))
-    teff_err = nv(row.get("teff_err"))
-    ecc_err = nv(row.get("eccentricity_err"))
+    mass_is_limit = bool(mass_earth_lim not in (0, None, "0"))
+    radius_is_limit = bool(radius_earth_lim not in (0, None, "0"))
 
-    hz_assessment = assess_habitable_zone(
-        semi_major_axis_au=a_au,
-        luminosity_log10=lum_log,
-        radius_solar=rad_star,
-        teff_k=teff,
-        eccentricity=ecc,
-        semi_major_axis_err=a_err,
-        luminosity_err=lum_err,
-        radius_err=rad_star_err,
-        teff_err=teff_err,
-        eccentricity_err=ecc_err,
-    )
-    hz_val = 1.0 if hz_assessment.conservative_hz else (0.5 if hz_assessment.optimistic_hz else (0.0 if hz_assessment.hz_classification in ("too_hot", "too_cold") else None))
+    # Shared rule: Non-zero limit flag means inequality constraint, treated as missing (None)
+    a_au     = val_or_none_if_limit(row.get("semi_major_axis_au"), semi_major_axis_lim)
+    lum_log  = val_or_none_if_limit(row.get("luminosity_solar"), luminosity_solar_lim)
+    rad_star = val_or_none_if_limit(row.get("radius_solar"), radius_solar_lim)
+    period   = val_or_none_if_limit(row.get("period_days"), period_days_lim)
+    mstar    = val_or_none_if_limit(row.get("mass_solar"), mass_solar_lim)
+    teff     = val_or_none_if_limit(row.get("teff_best_k"), teff_lim)
+    ecc      = val_or_none_if_limit(row.get("eccentricity"), eccentricity_lim)
+    rade     = val_or_none_if_limit(row.get("radius_earth"), radius_earth_lim)
+    masse    = val_or_none_if_limit(row.get("mass_earth"), mass_earth_lim)
+    teq      = val_or_none_if_limit(row.get("eq_temperature_k"), eq_temperature_lim) or derive_teq(a_au, lum_log, rad_star, teff)
+    age      = nv(row.get("age_gaia_gyr")) or val_or_none_if_limit(row.get("age_nasa_gyr"), age_nasa_lim)
+
+    if not skip_hz:
+        # Full Kopparapu habitable-zone assessment (including eccentricity)
+        a_err = nv(row.get("semi_major_axis_err")) if a_au is not None else None
+        lum_err = nv(row.get("luminosity_solar_err")) if lum_log is not None else None
+        rad_star_err = nv(row.get("radius_solar_err")) if rad_star is not None else None
+        teff_err = nv(row.get("teff_err")) if teff is not None else None
+        ecc_err = nv(row.get("eccentricity_err")) if ecc is not None else None
+
+        hz_assessment = assess_habitable_zone(
+            semi_major_axis_au=a_au,
+            luminosity_log10=lum_log,
+            radius_solar=rad_star,
+            teff_k=teff,
+            eccentricity=ecc,
+            semi_major_axis_err=a_err,
+            luminosity_err=lum_err,
+            radius_err=rad_star_err,
+            teff_err=teff_err,
+            eccentricity_err=ecc_err,
+        )
+        hz_val = 1.0 if hz_assessment.conservative_hz else (0.5 if hz_assessment.optimistic_hz else (0.0 if hz_assessment.hz_classification in ("too_hot", "too_cold") else None))
+    else:
+        hz_assessment = None
+        hz_val = None
+
+    # Radius provenance (calculated from mass via M-R relation)
+    is_radius_imputed = bool(row.get("is_radius_imputed", False))
+    rad_raw = row.get("radius_raw_source") or {}
+    if isinstance(rad_raw, str):
+        try:
+            rad_raw = json.loads(rad_raw)
+        except Exception:
+            rad_raw = {}
+    if rad_raw.get("is_radius_imputed") or (rad_raw.get("pl_rade_reflink") and "Calculated Value" in str(rad_raw.get("pl_rade_reflink"))):
+        is_radius_imputed = True
+
+    # Mass provenance
+    is_imputed = bool(row.get("is_imputed", False))
+    raw_source = row.get("raw_source") or {}
+    if isinstance(raw_source, str):
+        try:
+            raw_source = json.loads(raw_source)
+        except Exception:
+            raw_source = {}
+    is_minimum_mass = bool(raw_source.get("is_minimum_mass", False))
+    bmassprov = raw_source.get("pl_bmassprov")
+    # Rule 3: Unknown mass provenance treated as imputed
+    if masse is not None and not bmassprov:
+        is_imputed = True
+    elif bmassprov == "M-R relationship":
+        is_imputed = True
 
     # ── Track 1: Similarity (ESI-based) ────────────────────────────────────────
     masse_for_esi = masse
@@ -491,18 +588,32 @@ def _compute_score_planet(row: pd.Series) -> dict:
     delta_t = 0.0
 
     rho = None
-    if masse is not None and rade is not None and rade > 0:
+    if masse is not None and rade is not None and rade > 0 and not is_imputed and not is_radius_imputed and not mass_is_limit and not radius_is_limit:
         rho = masse / (rade ** 3)
     
     teq_val    = score_teq(teq_mid, delta_t)
     rad_val    = score_radius(rade)
     mass_val   = score_mass(masse)
 
-    sim_score = compute_similarity_esi(rade, masse_for_esi, teq_mid)
+    sim_score = compute_similarity_esi(
+        rade, masse_for_esi, teq_mid,
+        is_imputed=is_imputed,
+        is_radius_imputed=is_radius_imputed,
+        mass_is_limit=mass_is_limit,
+        radius_is_limit=radius_is_limit,
+    )
 
     # ── Track 2: Environmental safety (Bayesian prior shrinkage) ─────────────
+    # Escape velocity and mass loss must not treat M-R imputed mass as an empirical measurement
+    masse_for_escape = None if is_imputed else masse
     raw_safety = {
-        "xuv_escape_score": score_xuv_escape(teq, teff, rade, masse, age),
+        "xuv_escape_score": score_xuv_escape(
+            teq, teff, rade, masse_for_escape, age,
+            mass_is_limit=mass_is_limit,
+            radius_is_limit=radius_is_limit,
+            is_mass_imputed=is_imputed,
+            is_radius_imputed=is_radius_imputed,
+        ),
         "tidal_lock_score": score_tidal_lock(a_au, mstar, rade),
         "ecc_score":        score_eccentricity(ecc),
         "age_score":        score_age(age) if age is not None else None,
@@ -516,10 +627,20 @@ def _compute_score_planet(row: pd.Series) -> dict:
     safety_score = sum(effective_safety[k] * RISK_WEIGHTS[k] for k in RISK_WEIGHTS)
 
     # ── Composite with Terrestrial Surface Gating ────────────────────────────
-    rocky_prob = p_rocky(rade, masse)
+    rocky_prob = p_rocky(
+        rade, masse,
+        is_minimum_mass=is_minimum_mass,
+        is_imputed=is_imputed,
+        is_radius_imputed=is_radius_imputed,
+        mass_is_limit=mass_is_limit,
+        radius_is_limit=radius_is_limit,
+    )
     if sim_score is not None:
         base_composite = SIMILARITY_WEIGHT * sim_score + SAFETY_WEIGHT * safety_score
-        composite = base_composite * rocky_prob
+        if isinstance(rocky_prob, (int, float)):
+            composite = base_composite * rocky_prob
+        else:
+            composite = None
     else:
         composite = None
 
@@ -530,14 +651,57 @@ def _compute_score_planet(row: pd.Series) -> dict:
     if safety_score is not None:
         safety_score = max(0.0, min(1.0, safety_score))
 
+    if skip_hz:
+        return {
+            "composite_score": composite,
+            "similarity_score": sim_score,
+            "safety_score": safety_score,
+        }
+
+    if rade is not None:
+        if is_radius_imputed:
+            radius_provenance_label = "radius estimated"
+        elif not rad_raw:
+            radius_provenance_label = "unknown"
+        else:
+            radius_provenance_label = "measured"
+    else:
+        radius_provenance_label = "missing"
+
+    if masse is not None:
+        if bmassprov:
+            mass_provenance_label = bmassprov
+        elif not raw_source:
+            mass_provenance_label = "unknown"
+            is_imputed = True
+        elif is_imputed:
+            mass_provenance_label = "imputed"
+        else:
+            mass_provenance_label = "measured"
+    else:
+        mass_provenance_label = "missing"
+
+    mass_is_empirical = bool(masse is not None and masse > 0 and not is_imputed and not mass_is_limit)
+    radius_is_valid = bool(rade is not None and rade > 0 and not radius_is_limit)
+    mass_estimated_for_esi = bool((not mass_is_empirical) and radius_is_valid)
+
     esi_detail = {}
     if rade is not None and rade > 0:
         esi_detail["radius_esi"] = round(esi_component(rade, 1.0, ESI_EXPONENTS["radius"]), 4)
-    if masse is not None and masse > 0 and rade is not None and rade > 0:
-        rho = masse / (rade ** 3)
-        esi_detail["density_esi"] = round(esi_component(rho, 1.0, ESI_EXPONENTS["bulk_density"]), 4)
-        vesc = math.sqrt(masse / rade)
-        esi_detail["vesc_esi"] = round(esi_component(vesc, 1.0, ESI_EXPONENTS["escape_velocity"]), 4)
+
+    m_esi = masse if mass_is_empirical else (((rade ** 3.5) if rade <= 1.5 else (rade ** 2.06)) if radius_is_valid else None)
+    if m_esi is not None and rade is not None and rade > 0:
+        rho_esi = m_esi / (rade ** 3)
+        vesc_esi = math.sqrt(m_esi / rade)
+        esi_detail["density_esi"] = round(esi_component(rho_esi, 1.0, ESI_EXPONENTS["bulk_density"]), 4)
+        esi_detail["vesc_esi"] = round(esi_component(vesc_esi, 1.0, ESI_EXPONENTS["escape_velocity"]), 4)
+        if mass_estimated_for_esi:
+            esi_detail["mass_estimated_for_esi"] = True
+            esi_detail["mass_used_for_esi"] = round(m_esi, 4)
+    if is_radius_imputed:
+        esi_detail["radius_estimated"] = True
+        esi_detail["radius_provenance"] = "radius estimated"
+        esi_detail["radius_imputed_note"] = "Calculated radius from mass"
     if teq is not None and teq > 0:
         esi_detail["teq_esi"] = round(esi_component(teq, TEQ_REF_K, ESI_EXPONENTS["surface_temp"]), 4)
 
@@ -546,14 +710,38 @@ def _compute_score_planet(row: pd.Series) -> dict:
         "method":      "geometric_esi",
         "sim_weight":  SIMILARITY_WEIGHT,
         "risk_weight": SAFETY_WEIGHT,
-        "p_rocky":     round(rocky_prob, 4),
+        "p_rocky":     round(rocky_prob, 4) if isinstance(rocky_prob, (int, float)) else "unknown",
+        "radius_provenance": radius_provenance_label,
+        "mass_provenance": mass_provenance_label,
+        "is_radius_imputed": is_radius_imputed,
+        "is_mass_imputed": is_imputed,
+        "mass_estimated_for_esi": mass_estimated_for_esi,
+        "radius_estimated_from_mass": bool(row.get("radius_earth") is None and masse is not None and not is_imputed and not mass_is_limit),
+        "xuv_escape_mass_estimated": bool(masse is None and rade is not None and not radius_is_limit),
+        "xuv_escape_radius_estimated": bool(rade is None and masse is not None and not mass_is_limit),
         "inputs": {
             "a_au": a_au, "lum_log": lum_log, "period_days": period,
             "mstar": mstar, "teff_k": teff, "eccentricity": ecc,
             "radius_earth": rade, "mass_earth": masse, "teq_k": teq, "age_gyr": age,
             "radius_solar": rad_star,
-            "is_imputed": (masse is None and rade is not None),
-            "mass_imputed": (masse is None and rade is not None),
+            "radius_provenance": radius_provenance_label,
+            "mass_provenance": mass_provenance_label,
+            "is_imputed": is_imputed,
+            "mass_imputed": is_imputed,
+            "is_radius_imputed": is_radius_imputed,
+        },
+        "limit_flags": {
+            "semi_major_axis": semi_major_axis_lim,
+            "period_days": period_days_lim,
+            "eccentricity": eccentricity_lim,
+            "radius_earth": radius_earth_lim,
+            "mass_earth": mass_earth_lim,
+            "eq_temperature": eq_temperature_lim,
+            "teff": teff_lim,
+            "luminosity": luminosity_solar_lim,
+            "radius_solar": radius_solar_lim,
+            "mass_solar": mass_solar_lim,
+            "age": age_nasa_lim,
         },
         "esi_components": esi_detail,
         "safety":       {k: round(v, 4) if v is not None else None for k, v in raw_safety.items()},
@@ -581,6 +769,7 @@ def _compute_score_planet(row: pd.Series) -> dict:
             "reference_mass_earth": hz_assessment.reference_mass_earth,
             "mass_reference_note": hz_assessment.mass_reference_note,
             "boundaries": hz_assessment.boundaries,
+            "fixed_inputs": hz_assessment.fixed_inputs,
             "warnings": hz_assessment.warnings,
             "scientific_notes": hz_assessment.scientific_notes,
         },
@@ -615,10 +804,42 @@ def score_planet(row: pd.Series) -> dict:
     
     masse = nv(row.get("mass_earth"))
     rade  = nv(row.get("radius_earth"))
-    is_imputed = (masse is None and rade is not None)
+    raw_source = row.get("raw_source") or {}
+    if isinstance(raw_source, str):
+        try:
+            raw_source = json.loads(raw_source)
+        except Exception:
+            raw_source = {}
+    bmassprov = raw_source.get("pl_bmassprov")
+    is_imputed = bool(row.get("is_imputed", False)) or (bmassprov == "M-R relationship") or (masse is None and rade is not None) or (masse is not None and not bmassprov)
+
+    is_radius_imputed = bool(row.get("is_radius_imputed", False))
+    rad_raw = row.get("radius_raw_source") or {}
+    if isinstance(rad_raw, str):
+        try:
+            rad_raw = json.loads(rad_raw)
+        except Exception:
+            rad_raw = {}
+    if rad_raw.get("is_radius_imputed") or (rad_raw.get("pl_rade_reflink") and "Calculated Value" in str(rad_raw.get("pl_rade_reflink"))):
+        is_radius_imputed = True
 
     base["is_imputed"] = is_imputed
     base["mass_imputed"] = is_imputed
+    base["is_radius_imputed"] = is_radius_imputed
+    if rade is not None:
+        if is_radius_imputed:
+            radius_prov = "radius estimated"
+        elif not rad_raw:
+            radius_prov = "unknown"
+        else:
+            radius_prov = "measured"
+    else:
+        radius_prov = "missing"
+    base["radius_provenance"] = radius_prov
+
+    mass_is_empirical = bool(masse is not None and masse > 0 and not is_imputed and not bool(row.get("mass_earth_lim")))
+    radius_is_valid = bool(rade is not None and rade > 0 and not bool(row.get("radius_earth_lim")))
+    base["mass_estimated_for_esi"] = bool((not mass_is_empirical) and radius_is_valid)
     base["composite_score_iqr"] = None
 
     if base["composite_score"] is not None:
@@ -641,13 +862,12 @@ def score_planet(row: pd.Series) -> dict:
         if r_sigma > 0 or m_sigma > 0 or is_imputed:
             draws = []
             for _ in range(100): # 100 draws for stable quartile determination
-                perturbed = pd.Series(row.to_dict())
-                if rade is not None and r_sigma > 0:
+                perturbed = row.copy()
+                if rade is not None and r_sigma > 0 and not is_radius_imputed:
                     perturbed["radius_earth"] = max(0.01, rng.normal(rade, r_sigma))
                 if masse is not None and m_sigma > 0 and not is_imputed:
                     perturbed["mass_earth"] = max(0.01, rng.normal(masse, m_sigma))
-                # if is_imputed, mass is None so _compute_score_planet will impute it from the drawn radius
-                res = _compute_score_planet(perturbed)
+                res = _compute_score_planet(perturbed, skip_hz=True)
                 if res["composite_score"] is not None:
                     draws.append(res["composite_score"])
             if draws:
@@ -663,31 +883,80 @@ def fetch_planets(session) -> pd.DataFrame:
             p.planet_id, p.planet_name, p.discovery_method, p.discovery_year,
             s.hip_name AS hostname,
             MAX(CASE WHEN pp.param_name='semi_major_axis_au'  THEN pp.value END) AS semi_major_axis_au,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au'  THEN 
+                COALESCE((pp.uncertainty_upper + pp.uncertainty_lower) / 2.0, pp.uncertainty_upper, pp.uncertainty_lower)
+            END) AS semi_major_axis_err,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au'  THEN (pp.raw_source->>'limit_flag')::int END) AS semi_major_axis_lim,
             MAX(CASE WHEN pp.param_name='period_days'         THEN pp.value END) AS period_days,
+            MAX(CASE WHEN pp.param_name='period_days'         THEN (pp.raw_source->>'limit_flag')::int END) AS period_days_lim,
             MAX(CASE WHEN pp.param_name='eccentricity'        THEN pp.value END) AS eccentricity,
+            MAX(CASE WHEN pp.param_name='eccentricity'        THEN 
+                COALESCE((pp.uncertainty_upper + pp.uncertainty_lower) / 2.0, pp.uncertainty_upper, pp.uncertainty_lower)
+            END) AS eccentricity_err,
+            MAX(CASE WHEN pp.param_name='eccentricity'        THEN (pp.raw_source->>'limit_flag')::int END) AS eccentricity_lim,
             MAX(CASE WHEN pp.param_name='radius_earth'        THEN pp.value END) AS radius_earth,
+            MAX(CASE WHEN pp.param_name='radius_earth'        THEN 
+                COALESCE((pp.uncertainty_upper + pp.uncertainty_lower) / 2.0, pp.uncertainty_upper, pp.uncertainty_lower)
+            END) AS radius_earth_err,
+            MAX(CASE WHEN pp.param_name='radius_earth'        THEN (pp.raw_source->>'limit_flag')::int END) AS radius_earth_lim,
+            MAX(CASE WHEN pp.param_name='radius_earth'        THEN pp.is_imputed::int END) AS is_radius_imputed,
+            MAX(CASE WHEN pp.param_name='radius_earth'        THEN pp.raw_source::text END) AS radius_raw_source,
             MAX(CASE WHEN pp.param_name='mass_earth'          THEN pp.value END) AS mass_earth,
+            MAX(CASE WHEN pp.param_name='mass_earth'          THEN 
+                COALESCE((pp.uncertainty_upper + pp.uncertainty_lower) / 2.0, pp.uncertainty_upper, pp.uncertainty_lower)
+            END) AS mass_earth_err,
+            MAX(CASE WHEN pp.param_name='mass_earth'          THEN (pp.raw_source->>'limit_flag')::int END) AS mass_earth_lim,
+            MAX(CASE WHEN pp.param_name='mass_earth'          THEN pp.is_imputed::int END) AS is_imputed,
+            MAX(CASE WHEN pp.param_name='mass_earth'          THEN pp.raw_source::text END) AS raw_source,
             MAX(CASE WHEN pp.param_name='eq_temperature_k'    THEN pp.value END) AS eq_temperature_k,
+            MAX(CASE WHEN pp.param_name='eq_temperature_k'    THEN (pp.raw_source->>'limit_flag')::int END) AS eq_temperature_lim,
             MAX(CASE WHEN sp.param_name='teff_best_k'         THEN sp.value END) AS teff_best_k,
-            MAX(CASE WHEN sp.param_name='luminosity_solar'    THEN sp.value END) AS luminosity_solar,
+            MAX(CASE WHEN sp.param_name='teff_best_k'         THEN 
+                COALESCE((sp.uncertainty_upper + sp.uncertainty_lower) / 2.0, sp.uncertainty_upper, sp.uncertainty_lower)
+            END) AS teff_err,
+            MAX(CASE WHEN sp.param_name='teff_best_k'         THEN (sp.raw_source->>'limit_flag')::int END) AS teff_lim,
+            MAX(CASE WHEN sp.param_name='log10_luminosity_solar' THEN sp.value END) AS luminosity_solar,
+            MAX(CASE WHEN sp.param_name='log10_luminosity_solar' THEN 
+                COALESCE((sp.uncertainty_upper + sp.uncertainty_lower) / 2.0, sp.uncertainty_upper, sp.uncertainty_lower)
+            END) AS luminosity_solar_err,
+            MAX(CASE WHEN sp.param_name='log10_luminosity_solar' THEN (sp.raw_source->>'limit_flag')::int END) AS luminosity_solar_lim,
             MAX(CASE WHEN sp.param_name='radius_solar'        THEN sp.value END) AS radius_solar,
+            MAX(CASE WHEN sp.param_name='radius_solar'        THEN 
+                COALESCE((sp.uncertainty_upper + pp_err_sub.rad_err) / 2.0, sp.uncertainty_upper, sp.uncertainty_lower)
+            END) AS radius_solar_err,
+            MAX(CASE WHEN sp.param_name='radius_solar'        THEN (sp.raw_source->>'limit_flag')::int END) AS radius_solar_lim,
             MAX(CASE WHEN sp.param_name='mass_solar'          THEN sp.value END) AS mass_solar,
+            MAX(CASE WHEN sp.param_name='mass_solar'          THEN (sp.raw_source->>'limit_flag')::int END) AS mass_solar_lim,
             MAX(CASE WHEN sp.param_name='age_gaia_gyr'        THEN sp.value END) AS age_gaia_gyr,
-            MAX(CASE WHEN sp.param_name='age_nasa_gyr'        THEN sp.value END) AS age_nasa_gyr
+            MAX(CASE WHEN sp.param_name='age_nasa_gyr'        THEN sp.value END) AS age_nasa_gyr,
+            MAX(CASE WHEN sp.param_name='age_nasa_gyr'        THEN (sp.raw_source->>'limit_flag')::int END) AS age_nasa_lim
         FROM planets p
         JOIN stars s ON p.star_id = s.star_id
         LEFT JOIN planet_parameters pp
             ON pp.planet_id=p.planet_id AND pp.is_default=true AND pp.valid_to IS NULL
         LEFT JOIN star_parameters sp
             ON sp.star_id=s.star_id AND sp.is_default=true AND sp.valid_to IS NULL
+        LEFT JOIN (
+            SELECT star_id, uncertainty_lower AS rad_err
+            FROM star_parameters
+            WHERE param_name='radius_solar' AND is_default=true AND valid_to IS NULL
+        ) pp_err_sub ON pp_err_sub.star_id = s.star_id
         WHERE p.status='confirmed'
         GROUP BY p.planet_id, p.planet_name, p.discovery_method, p.discovery_year, s.hip_name
     """)).fetchall()
     return pd.DataFrame(rows, columns=[
         "planet_id","planet_name","discovery_method","discovery_year","hostname",
-        "semi_major_axis_au","period_days","eccentricity","radius_earth","mass_earth",
-        "eq_temperature_k","teff_best_k","luminosity_solar","radius_solar","mass_solar",
-        "age_gaia_gyr","age_nasa_gyr",
+        "semi_major_axis_au","semi_major_axis_err","semi_major_axis_lim",
+        "period_days","period_days_lim",
+        "eccentricity","eccentricity_err","eccentricity_lim",
+        "radius_earth","radius_earth_err","radius_earth_lim","is_radius_imputed","radius_raw_source",
+        "mass_earth","mass_earth_err","mass_earth_lim","is_imputed","raw_source",
+        "eq_temperature_k","eq_temperature_lim",
+        "teff_best_k","teff_err","teff_lim",
+        "luminosity_solar","luminosity_solar_err","luminosity_solar_lim",
+        "radius_solar","radius_solar_err","radius_solar_lim",
+        "mass_solar","mass_solar_lim",
+        "age_gaia_gyr","age_nasa_gyr","age_nasa_lim"
     ])
 
 

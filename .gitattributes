@@ -1,0 +1,2 @@
+# Keep JSON fixtures binary to preserve byte-exact SHA-256 across all platforms
+tests/fixtures/**/*.json -text
