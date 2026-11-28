@@ -1,17 +1,17 @@
-from datetime import datetime, timezone
 """FastAPI gateway for the Exoplanet Discovery Platform."""
 import asyncio
+import csv
+import io
 import json
 import math
 import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import List, Optional
 
 from fastapi import BackgroundTasks, Depends, FastAPI, HTTPException, Query, Request
-from fastapi.responses import JSONResponse, StreamingResponse
-import csv
-import io
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse, StreamingResponse
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.errors import RateLimitExceeded
 from slowapi.util import get_remote_address
@@ -23,10 +23,12 @@ from api.db import get_db
 from api.models import (
     AlertItem,
     AtmosphericRetrievalItem,
+    DataProvenance,
     HitranLineItem,
     MoleculeDetectionItem,
     OrbitalGapItem,
     PaginatedResponse,
+    ParamProvenance,
     PlanetListItem,
     PlanetProfileVector,
     PlatformStats,
@@ -45,23 +47,23 @@ from api.models import (
     StarSystemResponse,
     SystemPlanet,
     SystemPlanetItem,
-    DataProvenance,
-    ParamProvenance,
+)
+from modules.config import (
+    BIOSIG_MODEL_VERSION as BIOSIG_VERSION,
 )
 from modules.config import (
     HABITABILITY_MODEL_VERSION as SCORE_VERSION,
 )
 from modules.config import (
     ORBITAL_MODEL_VERSION as PRED_VERSION,
-    BIOSIG_MODEL_VERSION as BIOSIG_VERSION,
 )
 from modules.config import (
     PROJECT_ROOT,
     RETRIEVAL_OUTPUT_DIR,
 )
+from modules.discovery_score import compute_data_quality_component
 from modules.platon_retrieval import new_id
 from modules.retrieval_reproducibility import sanitize_legacy_retrieval_record
-from modules.discovery_score import compute_data_quality_component
 
 limiter = Limiter(key_func=get_remote_address)
 
@@ -160,17 +162,17 @@ async def get_taxonomy_stats(session: AsyncSession = Depends(get_db)):
             FROM taxonomy_clusters tc
             ORDER BY tc.planet_id, tc.run_at DESC, tc.cluster_label DESC
         )
-        SELECT 
-            CASE 
+        SELECT
+            CASE
                 WHEN lt.cluster_label = -1 THEN 'Unassigned (HDBSCAN Noise)'
                 ELSE COALESCE(lt.cluster_name, 'Unknown')
-            END AS cluster_label, 
+            END AS cluster_label,
             COUNT(*)::int AS count
         FROM latest_taxonomy lt
         JOIN planets p ON lt.planet_id = p.planet_id
         WHERE p.status = 'confirmed'
-        GROUP BY 
-            CASE 
+        GROUP BY
+            CASE
                 WHEN lt.cluster_label = -1 THEN 'Unassigned (HDBSCAN Noise)'
                 ELSE COALESCE(lt.cluster_name, 'Unknown')
             END
@@ -262,19 +264,19 @@ async def export_planets(
 
     output = io.StringIO()
     writer = csv.writer(output)
-    
+
     # Write header
     headers = list(rows[0].keys())
     writer.writerow(headers)
-    
+
     # Write rows
     for row in rows:
         writer.writerow([row[h] for h in headers])
-        
+
     output.seek(0)
     return StreamingResponse(
-        iter([output.getvalue()]), 
-        media_type="text/csv", 
+        iter([output.getvalue()]),
+        media_type="text/csv",
         headers={"Content-Disposition": "attachment; filename=exo_planets_export.csv"}
     )
 
