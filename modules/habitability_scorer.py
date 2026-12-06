@@ -14,11 +14,9 @@ Track 2: safety_score  (novel contribution — not in UPR or any public tool)
   No public comparison benchmark exists — this is our scientific addition
   What it answers: "How safe is this planet's environment for life?" (higher = safer)
 
-composite_score = 0.70 * similarity_score + 0.30 * safety_score
-  Weighting: similarity is the primary filter, risk adjusts within it.
-  This is the full habitability assessment — more complete than ESI alone.
-
-Model version: 5.0.0
+composite_score = (0.50 * hz_score + 0.20 * structural_esi + 0.30 * safety_score) * P_rocky
+  Classic 4-term ESI (including Teq, w=5.58) is preserved standalone as similarity_score.
+  Model version: 5.2.0
 """
 
 import sys, math, uuid, json, hashlib
@@ -49,9 +47,26 @@ from modules.utils import (
     parse_raw_source,
     val_or_none_if_limit,
 )
-from modules.habitable_zone import assess_habitable_zone, resolve_stellar_luminosity
-SIMILARITY_WEIGHT   = 0.70
-SAFETY_WEIGHT       = 0.30
+from modules.habitable_zone import (
+    assess_habitable_zone,
+    calculate_incident_flux,
+    resolve_stellar_luminosity,
+)
+from modules.xuv_physics import (
+    SOLAR_CONSTANT_W_M2,
+    compute_mass_loss,
+    compute_t_sat,
+    xuv_integral,
+)
+
+# ── Composite Scoring Weights (Decoupled HZ + Structural ESI + Safety) ────────
+HZ_WEIGHT             = 0.50
+STRUCTURAL_ESI_WEIGHT = 0.20
+SIMILARITY_WEIGHT     = HZ_WEIGHT + STRUCTURAL_ESI_WEIGHT  # 0.70 combined physical habitability track
+SAFETY_WEIGHT         = 0.30
+
+assert abs(HZ_WEIGHT + STRUCTURAL_ESI_WEIGHT + SAFETY_WEIGHT - 1.0) < 1e-9
+assert abs(SIMILARITY_WEIGHT + SAFETY_WEIGHT - 1.0) < 1e-9
 
 # ── Track 1: ESI exponents ────────────────────────────────────────────────────
 # Source: Schulze-Makuch, D., Méndez, A., et al. (2011). "A Two-Tiered
@@ -257,40 +272,30 @@ def score_radius(rad): return esi_component(rad,  1.0, ESI_EXPONENTS["radius"])
 def score_mass(mass):  return esi_component(mass, 1.0, 0.6302)  # Schulze-Makuch et al. 2011 Table 1; kept for DB display, NOT used in compute_similarity_esi
 
 
-def compute_similarity_esi(radius, mass, teq, is_imputed: bool = False,
-                           is_radius_imputed: bool = False,
-                           mass_is_limit: bool = False, radius_is_limit: bool = False):
+def _esi_geometric_mean(
+    radius,
+    mass,
+    teq=None,
+    *,
+    include_teq: bool = True,
+    is_imputed: bool = False,
+    is_radius_imputed: bool = False,
+    mass_is_limit: bool = False,
+    radius_is_limit: bool = False,
+):
     """
-    Earth Similarity Index — geometric mean with w_i/n.
-    Matches exact UPR / Schulze-Makuch et al. 2011 methodology.
-
-    Formula: ESI = product( (1 - |x_i - x_0| / (x_i + x_0)) ^ (w_i / n) )
-    where n is the number of available parameters.
-
-    Components (when data available):
-      - radius (w=0.57)
-      - bulk_density (w=1.07)
-      - escape_velocity (w=0.70)
-      - surface_temp (w=5.58, ref=288K)
-    
-    Provenance rules:
-      - Limit values: treated as missing (not empirical measurements).
-      - If mass is missing, imputed or a limit: estimate it from radius for the similarity score only
-        (m = r^3.5 if r <= 1.5 else r^2.06) to preserve the 4-term ESI exponent normalization
-        (Schulze-Makuch et al. 2011 empirical scaling).
-      - Estimates must NEVER be built from a limit value: if radius is missing or a limit,
-        no mass estimate is built.
+    Shared Schulze-Makuch et al. (2011) geometric-mean ESI kernel.
+    When include_teq=True, computes classic 4-term ESI (standalone similarity_score).
+    When include_teq=False, computes 3-term structural/interior ESI (radius, bulk density,
+    escape velocity) so thermal weighting (w=5.58) cannot overwhelm Kopparapu HZ boundaries.
     """
     r = val_or_none_if_limit(radius, 1 if radius_is_limit else 0)
     m = val_or_none_if_limit(mass, 1 if mass_is_limit else 0)
-    t = nv(teq)
+    t = nv(teq) if include_teq else None
 
-    # Mass is empirical only if measured, not imputed, not a limit
     mass_is_empirical = (m is not None and m > 0 and not is_imputed and not mass_is_limit)
     radius_is_valid = (r is not None and r > 0 and not radius_is_limit)
 
-    # When mass is unmeasured, imputed, or a limit, estimate mass from radius
-    # for similarity score only, provided radius is valid and not a limit
     if not mass_is_empirical and radius_is_valid:
         m = (r ** 3.5) if r <= 1.5 else (r ** 2.06)
 
@@ -312,14 +317,17 @@ def compute_similarity_esi(radius, mass, teq, is_imputed: bool = False,
         if raw > 0:
             available.append((raw, ESI_EXPONENTS["escape_velocity"]))
 
-    if t is not None and t > 0:
+    if include_teq and t is not None and t > 0:
         raw = 1.0 - abs(t - TEQ_REF_K) / (t + TEQ_REF_K)
         if raw > 0:
             available.append((raw, ESI_EXPONENTS["surface_temp"]))
 
     n = len(available)
-    has_thermal = any(w == ESI_EXPONENTS["surface_temp"] for _, w in available)
-    if n < 2 or not has_thermal:
+    if include_teq:
+        has_thermal = any(w == ESI_EXPONENTS["surface_temp"] for _, w in available)
+        if n < 2 or not has_thermal:
+            return None
+    elif n < 1:
         return None
 
     prod = 1.0
@@ -328,70 +336,89 @@ def compute_similarity_esi(radius, mass, teq, is_imputed: bool = False,
     return float(prod)
 
 
-def xuv_integral(t_gyr, t_sat_gyr):
-    t_sec = t_gyr * 1e9 * 365.25 * 24 * 3600
-    t_sat_sec = t_sat_gyr * 1e9 * 365.25 * 24 * 3600
-    if t_sec <= t_sat_sec:
-        return 1e-3 * t_sec
-    else:
-        return 1e-3 * t_sat_sec * (3.0 - 2.0 * math.sqrt(t_sat_sec / t_sec))
+def compute_similarity_esi(radius, mass, teq, is_imputed: bool = False,
+                           is_radius_imputed: bool = False,
+                           mass_is_limit: bool = False, radius_is_limit: bool = False):
+    """
+    Classic 4-term Earth Similarity Index (Schulze-Makuch et al. 2011).
+    Preserved intact for standalone similarity reporting and UPR HEC benchmarking.
+    """
+    return _esi_geometric_mean(
+        radius, mass, teq,
+        include_teq=True,
+        is_imputed=is_imputed,
+        is_radius_imputed=is_radius_imputed,
+        mass_is_limit=mass_is_limit,
+        radius_is_limit=radius_is_limit,
+    )
 
-def compute_mass_loss(teq, radius_earth, mass_earth, t_gyr, t_sat_gyr):
-    rp = radius_earth * 6.371e6
-    mp = mass_earth * 5.972e24
-    f_bol = 4 * 5.67e-8 * (teq ** 4)
-    integral_s = xuv_integral(t_gyr, t_sat_gyr)
-    u_xuv = f_bol * integral_s
-    delta_m = (0.1 * math.pi * (rp ** 3) * u_xuv) / (6.6743e-11 * mp)
-    return delta_m
 
-def score_xuv_escape(teq, teff, radius_earth, mass_earth, age_gyr,
+def compute_structural_esi(radius, mass, is_imputed: bool = False,
+                           is_radius_imputed: bool = False,
+                           mass_is_limit: bool = False, radius_is_limit: bool = False):
+    """
+    3-term interior/structural ESI (radius w=0.57, bulk_density w=1.07, escape_velocity w=0.70).
+    Excludes surface_temp (w=5.58) to avoid double-counting insolation with Kopparapu HZ.
+    """
+    return _esi_geometric_mean(
+        radius, mass, teq=None,
+        include_teq=False,
+        is_imputed=is_imputed,
+        is_radius_imputed=is_radius_imputed,
+        mass_is_limit=mass_is_limit,
+        radius_is_limit=radius_is_limit,
+    )
+
+
+def score_xuv_escape(s_eff, teff, radius_earth, mass_earth, age_gyr,
                      mass_is_limit: bool = False, radius_is_limit: bool = False,
                      is_mass_imputed: bool = False, is_radius_imputed: bool = False):
     # Classification: TRIAGE HEURISTIC (Luger & Barnes physics, but unfitted mapping)
-    # WARNING: The log_ratio mapping anchors [1, 6] are not fitted to atmospheric data.
-    # CAVEAT: For imputation-dominated planets (no measured mass, m = r**3), 
-    # R^3/M collapses to 1, causing the metric to degenerate to f(Teq, Teff).
-    teq = nv(teq); teff = nv(teff); age = nv(age_gyr)
+    # Bolometric flux: F_bol = S_eff * S_0 (S_0 = 1361.0 W/m^2, IAU 2015 Res B3).
+    # Strictly NO Teq / Bond-albedo reconstruction fallback when S_eff is unavailable.
+    s_eff_val = nv(s_eff)
+    teff_val = nv(teff)
+    age = nv(age_gyr)
     r = val_or_none_if_limit(radius_earth, 1 if radius_is_limit else 0)
     m = val_or_none_if_limit(mass_earth, 1 if mass_is_limit else 0)
     if is_mass_imputed:
         m = None
 
-    if teq is None or teff is None:
+    if s_eff_val is None or s_eff_val <= 0 or teff_val is None or teff_val <= 0:
         return None
-        
-    # Imputation fallback if missing radius or mass
-    # Estimates must NEVER be built from a limit value!
+
+    # Imputation fallback if missing radius or mass; never built from a limit value
     if m is None and r is not None and not radius_is_limit:
         m = r ** 3
     elif r is None and m is not None and not mass_is_limit:
-        r = m ** (1/3)
+        r = m ** (1.0 / 3.0)
     elif m is None and r is None:
         return None
-        
-    # Saturation time
-    t_sat = 0.1 + 0.9 * (6000 - teff) / (6000 - 3000)
-    t_sat = max(0.1, min(1.5, t_sat))
-    
+
+    t_sat = compute_t_sat(teff_val)
+    if t_sat is None:
+        return None
+
     def loss_for_t(t):
-        return compute_mass_loss(teq, r, m, t, t_sat)
-        
-    if age is not None:
+        return compute_mass_loss(s_eff_val, r, m, t, t_sat)
+
+    if age is not None and age > 0:
         dm = loss_for_t(age)
     else:
-        # Vectorized marginalization over 1-10 Gyr
-        t_samples = [i for i in range(1, 11)]
-        dm = sum(loss_for_t(t) for t in t_samples) / 10.0
-        
-    m_env = 1e-6 * 5.972e24 # 1 bar
-    
-    # Log rescaling for discrimination
-    log_ratio = math.log10(dm / m_env) if dm > 0 else -10
-    
+        # Marginalize over uniform 1-10 Gyr prior
+        dm_vals = [loss_for_t(t) for t in range(1, 11)]
+        if any(v is None for v in dm_vals):
+            return None
+        dm = sum(dm_vals) / 10.0
+
+    if dm is None:
+        return None
+
+    m_env = 1e-6 * 5.972e24  # 1 bar
+    log_ratio = math.log10(dm / m_env) if dm > 0 else -10.0
+
     # Map [1, 6] to [1, 0] (safe if log_ratio < 1, dangerous if log_ratio > 6)
-    # WARNING: These anchors are not fitted to data. This is not a calibrated probability.
-    score = 1.0 - (log_ratio - 1) / 5.0
+    score = 1.0 - (log_ratio - 1.0) / 5.0
     return float(max(0.0, min(1.0, score)))
 
 # Tidal locking likelihood — sigmoid function of tidal locking timescale
@@ -587,7 +614,15 @@ def _resolve_provenance(
     }
 
 
-def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
+_UNSET = object()
+
+
+def _compute_score_planet(
+    row: pd.Series,
+    skip_hz: bool = False,
+    hz_val_override=_UNSET,
+    s_eff_override=_UNSET,
+) -> dict:
     semi_major_axis_lim = optional_int_flag(row.get("semi_major_axis_lim"))
     period_days_lim = optional_int_flag(row.get("period_days_lim"))
     eccentricity_lim = optional_int_flag(row.get("eccentricity_lim"))
@@ -639,9 +674,24 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
             eccentricity_err=ecc_err,
         )
         hz_val = 1.0 if hz_assessment.conservative_hz else (0.5 if hz_assessment.optimistic_hz else (0.0 if hz_assessment.hz_classification in ("too_hot", "too_cold") else None))
+        s_eff = hz_assessment.incident_stellar_flux
     else:
         hz_assessment = None
-        hz_val = None
+        hz_val = hz_val_override if hz_val_override is not _UNSET else score_hz(a_au, lum_log, teff, rad_star, ecc)
+        if s_eff_override is not _UNSET:
+            s_eff = s_eff_override
+        else:
+            lum_res = resolve_stellar_luminosity(
+                luminosity_log10=lum_log,
+                radius_solar=rad_star,
+                teff_k=teff,
+            )
+            flux_res = calculate_incident_flux(
+                luminosity_solar=lum_res.luminosity_solar,
+                semi_major_axis_au=a_au,
+                eccentricity=ecc,
+            )
+            s_eff = flux_res.flux_orbit_averaged
 
     prov = _resolve_provenance(row, rade, masse, radius_is_limit, mass_is_limit)
     is_radius_imputed = prov["is_radius_imputed"]
@@ -654,7 +704,7 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
     radius_is_valid = prov["radius_is_valid"]
     mass_estimated_for_esi = prov["mass_estimated_for_esi"]
 
-    # ── Track 1: Similarity (ESI-based) ────────────────────────────────────────
+    # ── Track 1: Similarity (Classic 4-term ESI) & Structural ESI (3-term, no Teq) ─
     masse_for_esi = masse
     if masse is not None and rade is not None and rade > 0:
         max_plausible = 10.0 * (rade ** 2.5)
@@ -674,13 +724,20 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
         mass_is_limit=mass_is_limit,
         radius_is_limit=radius_is_limit,
     )
+    structural_esi = compute_structural_esi(
+        rade, masse_for_esi,
+        is_imputed=is_imputed,
+        is_radius_imputed=is_radius_imputed,
+        mass_is_limit=mass_is_limit,
+        radius_is_limit=radius_is_limit,
+    )
 
     # ── Track 2: Environmental safety (Bayesian prior shrinkage) ─────────────
     # Escape velocity and mass loss must not treat M-R imputed mass as an empirical measurement
     masse_for_escape = None if is_imputed else masse
     raw_safety = {
         "xuv_escape_score": score_xuv_escape(
-            teq, teff, rade, masse_for_escape, age,
+            s_eff, teff, rade, masse_for_escape, age,
             mass_is_limit=mass_is_limit,
             radius_is_limit=radius_is_limit,
             is_mass_imputed=is_imputed,
@@ -698,7 +755,7 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
     }
     safety_score = sum(effective_safety[k] * RISK_WEIGHTS[k] for k in RISK_WEIGHTS)
 
-    # ── Composite with Terrestrial Surface Gating ────────────────────────────
+    # ── Composite with Terrestrial Surface Gating (HZ + Structural ESI + Safety) ─
     rocky_prob = p_rocky(
         rade, masse,
         is_minimum_mass=is_minimum_mass,
@@ -708,8 +765,12 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
         radius_is_limit=radius_is_limit,
         radius_unverified=radius_unverified,
     )
-    if sim_score is not None:
-        base_composite = SIMILARITY_WEIGHT * sim_score + SAFETY_WEIGHT * safety_score
+    if hz_val is not None and structural_esi is not None:
+        base_composite = (
+            HZ_WEIGHT * hz_val
+            + STRUCTURAL_ESI_WEIGHT * structural_esi
+            + SAFETY_WEIGHT * safety_score
+        )
         if isinstance(rocky_prob, (int, float)):
             composite = base_composite * rocky_prob
         else:
@@ -721,6 +782,8 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
         composite = round(max(0.0, min(1.0, composite)), 4)
     if sim_score is not None:
         sim_score = max(0.0, min(1.0, sim_score))
+    if structural_esi is not None:
+        structural_esi = max(0.0, min(1.0, structural_esi))
     if safety_score is not None:
         safety_score = max(0.0, min(1.0, safety_score))
 
@@ -728,6 +791,7 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
         return {
             "composite_score": composite,
             "similarity_score": sim_score,
+            "structural_esi": structural_esi,
             "safety_score": safety_score,
         }
 
@@ -753,9 +817,12 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
 
     snapshot = {
         "model":       MODEL_VERSION,
-        "method":      "geometric_esi",
+        "method":      "hz_structural_esi_risk",
+        "hz_weight":   HZ_WEIGHT,
+        "structural_esi_weight": STRUCTURAL_ESI_WEIGHT,
         "sim_weight":  SIMILARITY_WEIGHT,
         "risk_weight": SAFETY_WEIGHT,
+        "flux_formula": f"S_eff * S_0 (S_0={SOLAR_CONSTANT_W_M2} W/m^2, IAU 2015 Res B3)",
         "p_rocky":     round(rocky_prob, 4) if isinstance(rocky_prob, (int, float)) else "unknown",
         "radius_provenance": radius_provenance_label,
         "mass_provenance": mass_provenance_label,
@@ -771,7 +838,7 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
             "a_au": a_au, "lum_log": lum_log, "period_days": period,
             "mstar": mstar, "teff_k": teff, "eccentricity": ecc,
             "radius_earth": rade, "mass_earth": masse, "teq_k": teq, "age_gyr": age,
-            "radius_solar": rad_star,
+            "radius_solar": rad_star, "incident_stellar_flux": s_eff,
             "radius_provenance": radius_provenance_label,
             "mass_provenance": mass_provenance_label,
             "is_imputed": is_imputed,
@@ -794,6 +861,7 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
         "esi_components": esi_detail,
         "safety":       {k: round(v, 4) if v is not None else None for k, v in raw_safety.items()},
         "sim_score":    round(sim_score, 4) if sim_score is not None else None,
+        "structural_esi": round(structural_esi, 4) if structural_esi is not None else None,
         "safety_score": round(safety_score, 4) if safety_score is not None else None,
         "hz_assessment": {
             "incident_stellar_flux": hz_assessment.incident_stellar_flux,
@@ -842,6 +910,7 @@ def _compute_score_planet(row: pd.Series, skip_hz: bool = False) -> dict:
         "eccentricity_score":       raw_safety["ecc_score"],
         "age_score":                raw_safety["age_score"],
         "similarity_score":         sim_score,
+        "structural_esi":           structural_esi,
         "safety_score":             safety_score,
         "input_snapshot":           json.dumps(snapshot),
     }
@@ -903,7 +972,12 @@ def score_planet(row: pd.Series) -> dict:
             perturbed = dict(base_row)
             perturbed["radius_earth"] = max(0.01, float(rng.normal(rade, r_sigma)))
             perturbed["mass_earth"] = max(0.01, float(rng.normal(masse, m_sigma)))
-            res = _compute_score_planet(perturbed, skip_hz=True)
+            res = _compute_score_planet(
+                perturbed,
+                skip_hz=True,
+                hz_val_override=base["hz_score"],
+                s_eff_override=base["incident_stellar_flux"],
+            )
             if res["composite_score"] is not None:
                 draws.append(res["composite_score"])
         if draws:
@@ -1106,14 +1180,15 @@ def run_upr_validation(session) -> dict:
                hs.input_snapshot
         FROM habitability_scores hs
         JOIN planets p ON hs.planet_id = p.planet_id
-        WHERE hs.model_version = :ver AND hs.composite_score IS NOT NULL
+        WHERE hs.model_version = :ver
     """), {"ver": MODEL_VERSION}).fetchall()
 
     our_composite  = {}
     our_similarity = {}
     for r in rows:
         name = r[0]
-        our_composite[name] = r[1]
+        if r[1] is not None:
+            our_composite[name] = r[1]
         snap = r[2]
         if isinstance(snap, str):
             snap = json.loads(snap)
@@ -1134,24 +1209,26 @@ def run_upr_validation(session) -> dict:
             upr_comp_v.append(upr_esi)
 
     print(f"\n  UPR reference planets : {len(UPR)}")
-    print(f"  Matched               : {len(matched_sim)}")
+    print(f"  Matched (similarity)  : {len(matched_sim)}  (composite: {len(matched_comp)})")
 
     if len(matched_sim) < 5:
         print("  Not enough matches -- run scorer first")
         return {}
 
     r_sim,  p_sim  = pearsonr(our_sim_v, upr_v)
-    r_comp, p_comp = pearsonr(our_comp_v, upr_comp_v)
+    r_comp, p_comp = pearsonr(our_comp_v, upr_comp_v) if len(our_comp_v) >= 5 else (float("nan"), float("nan"))
     rho_sim, _     = spearmanr(our_sim_v, upr_v)
 
     print(f"\n  {'Planet':<28} {'Sim':>6} {'Comp':>6} {'UPR':>6} {'Sim-UPR':>8}")
     print(f"  {'---'*10} {'---'*2} {'---'*2} {'---'*2} {'---'*3}")
-    for name, sim, comp, upr in sorted(
-        zip(matched_sim, our_sim_v, our_comp_v[:len(matched_sim)], upr_v),
-        key=lambda x: -x[3]
+    for name, sim, upr in sorted(
+        zip(matched_sim, our_sim_v, upr_v),
+        key=lambda x: -x[2]
     ):
+        comp = our_composite.get(name)
+        comp_s = f"{comp:>6.3f}" if comp is not None else "   -- "
         flag = " <--" if abs(sim - upr) > 0.15 else ""
-        print(f"  {name:<28} {sim:>6.3f} {comp:>6.3f} {upr:>6.3f} {sim-upr:>+8.3f}{flag}")
+        print(f"  {name:<28} {sim:>6.3f} {comp_s} {upr:>6.3f} {sim-upr:>+8.3f}{flag}")
 
     print(f"\n  -- Correlation against UPR ESI -------------------------")
     print(f"  Similarity score  Pearson r  = {r_sim:.3f}  (p={p_sim:.4f})")
@@ -1172,10 +1249,11 @@ def run():
     session = Session()
     run_at  = now_utc()
 
-    print(f"\nHabitability Scorer v{MODEL_VERSION} -- Geometric ESI + Risk")
-    print(f"  Similarity: geometric mean ESI (radius, density, vesc, Teq)")
+    print(f"\nHabitability Scorer v{MODEL_VERSION} -- Decoupled HZ + Structural ESI + Risk")
+    print(f"  HZ: Kopparapu flux membership; Structural ESI: radius, density, vesc")
+    print(f"  Classic ESI (4-term, Teq w=5.58) preserved standalone as similarity_score")
     print(f"  Safety factors:         {list(RISK_WEIGHTS.keys())}")
-    print(f"  Composite = {SIMILARITY_WEIGHT} x similarity + {SAFETY_WEIGHT} x safety")
+    print(f"  Composite = ({HZ_WEIGHT} x HZ + {STRUCTURAL_ESI_WEIGHT} x structural_esi + {SAFETY_WEIGHT} x safety) x P_rocky")
     print("=" * 60)
 
     print("\nLoading planet data ...")

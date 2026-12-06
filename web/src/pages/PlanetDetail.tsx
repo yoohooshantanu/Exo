@@ -206,11 +206,15 @@ export default function PlanetDetail() {
                 </div>
               </div>
               
-              <div className="flex justify-end gap-2 items-center mt-1">
-                <p className="text-[11px] text-muted-foreground">
-                  Composite: <span className="font-mono">
-                    {planet.habitability?.composite_score?.toFixed(2) ?? '—'} 
-                    {planet.habitability?.composite_score_iqr ? ` ± ${planet.habitability.composite_score_iqr.toFixed(2)}` : ''}
+              <div className="flex justify-end gap-2 items-center mt-1 flex-wrap">
+                <p className="text-[11px] text-muted-foreground" title="Decoupled composite: (0.50 HZ + 0.20 Structural ESI + 0.30 Safety) × P_rocky">
+                  Composite (HZ+Struct+Risk): <span className="font-mono">
+                    {planet.habitability?.composite_score?.toFixed(2) ?? '—'}
+                    {planet.habitability?.composite_score != null && (
+                      planet.habitability?.composite_score_iqr != null
+                        ? ` ± ${planet.habitability.composite_score_iqr.toFixed(2)}`
+                        : ' ± IQR unknown'
+                    )}
                   </span>
                 </p>
                 {planet.habitability?.is_imputed && (
@@ -239,8 +243,8 @@ export default function PlanetDetail() {
         {[
           { 
             val: planet.habitability?.similarity_score != null ? planet.habitability.similarity_score.toFixed(3) : '—', 
-            label: 'Similarity', 
-            desc: 'Earth Similarity Index' 
+            label: 'Classic ESI (Standalone)', 
+            desc: 'Schulze-Makuch 4-term ESI (decoupled from Composite)' 
           },
           { 
             val: planet.anomaly_risk?.safety_score != null ? planet.anomaly_risk.safety_score.toFixed(3) : '—', 
@@ -800,7 +804,7 @@ export default function PlanetDetail() {
       )}
 
       <div className="text-xs text-muted-foreground font-data pb-8 flex gap-4">
-        <span>Model v4.2</span>
+        <span>Model v5.2</span>
         <span>{planet.planet_id?.slice(0, 8)}</span>
         <span>{planet.hostname}</span>
       </div>

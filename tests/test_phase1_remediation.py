@@ -342,9 +342,9 @@ class TestInternalFallbacksAudit:
 
     def test_xuv_escape_estimates_never_built_from_limit(self):
         # Missing mass, but radius is a limit: cannot estimate m = r^3 from limit radius
-        assert score_xuv_escape(255.0, 5778.0, 1.0, None, 4.5, radius_is_limit=True) is None
+        assert score_xuv_escape(1.0, 5778.0, 1.0, None, 4.5, radius_is_limit=True) is None
         # Missing radius, but mass is a limit: cannot estimate r = m^(1/3) from limit mass
-        assert score_xuv_escape(255.0, 5778.0, None, 1.0, 4.5, mass_is_limit=True) is None
+        assert score_xuv_escape(1.0, 5778.0, None, 1.0, 4.5, mass_is_limit=True) is None
 
     def test_compute_similarity_esi_excludes_limits_and_imputed(self):
         # Mass limit: mass is estimated from radius (never built from the limit value)

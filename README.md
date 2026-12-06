@@ -11,7 +11,7 @@ Exo integrates these disparate streams into an open-source, automated **observat
 flowchart LR
     A["NASA Archive
 6,400+ planets"] --> B["Habitability
-Scorer v5.0"]
+Scorer v5.2"]
     A --> C["Orbital Gap
 Candidate Gen v3.1"]
     A --> D["Biosignature
@@ -47,7 +47,7 @@ A quick guide for researchers reviewing the platform:
 * 🌐 **Live Interactive Observatory**: [exo-five-orcin.vercel.app](https://exo-five-orcin.vercel.app)
 * 📖 **Scientific Methodology & Reproducibility Guide**: [`METHODOLOGY.md`](METHODOLOGY.md)
 * 🏷️ **Release & Audit Provenance**: [`v1.0.0-review`](https://github.com/yoohooshantanu/Exo/tree/v1.0.0-review)
-* 🧪 **Automated Test Suite**: 187 tests passing (`pytest`) with genuine compiled N-body REBOUND integrations.
+* 🧪 **Automated Test Suite**: 419 tests passing (`pytest`) with genuine compiled N-body REBOUND integrations.
 
 ### How the Decoupled Indices Work in Practice
 
@@ -55,9 +55,9 @@ Rather than blending habitability and telescope observation history into a circu
 
 | Target | Physical Triage ($0-100$) | Observability ($0-100$) | Characterization ($0-100$) | Triage Interpretation |
 | :--- | :---: | :---: | :---: | :--- |
-| **Earth** *(Control)* | **100.0** | **N/A** | **N/A** | Ground truth reference baseline; $P_{\text{rocky}} = 0.95$, ideal thermal equilibrium. |
-| **TRAPPIST-1 e** | **95.4** | **46.8** | **28.0** | **Prime Astrobiological Candidate:** Near-Earth density, rocky surface ($P_{\text{rocky}} = 0.95$), conservative HZ, but modest transmission SNR requires deep transit stacking on JWST. |
-| **K2-18 b** | **32.1** | **72.4** | **45.0** | **High-SNR Atmospheric Laboratory:** Sub-Neptune / Hycean candidate ($R_p = 2.61\,R_\oplus, P_{\text{rocky}} = 0.0$); suppressed physical habitability, but exceptionally bright transit depth for transmission spectroscopy. |
+| **Earth** *(Control)* | **94.4** | **N/A** | **N/A** | Ground truth reference baseline ($P_{\text{rocky}} = 0.999$, conservative HZ, Classic ESI $= 1.000$). |
+| **TOI-700 d** | **84.2** | **—** | **—** | **Prime In-Domain Candidate:** Earth-sized ($1.07\,R_\oplus$) in conservative HZ (`Comp = 0.842`, Classic ESI $= 0.931$); TRAPPIST-1 e retains high Classic ESI ($0.951$) but is flagged `hz_score = None` ($T_{\text{eff}} = 2566\text{ K} < 2600\text{ K}$). |
+| **K2-18 b** | **High-SNR Lab** | **High** | **JWST** | **Sub-Neptune Atmospheric Laboratory:** $R_p = 2.61\,R_\oplus$ ($P_{\text{rocky}} = 0.0$); suppressed physical habitability, but bright transit depth for transmission spectroscopy. |
 | **Jupiter** *(Control)* | **0.0** | **N/A** | **N/A** | Negative control; gas giant lacking solid surface ($P_{\text{rocky}} = 0.0$). |
 
 1. **Physical Triage ($0-100$)**: Intrinsic habitability and terrestrial surface likelihood prior to observation bias ($P_{\text{rocky}}$, XUV survival, thermal equilibrium).
@@ -72,7 +72,7 @@ Rather than blending habitability and telescope observation history into a circu
 - [At a Glance — 60-Second Walkthrough](#-at-a-glance--60-second-walkthrough)
 - [Decision Layer (Three Decoupled Discovery Indices)](#-decision-layer-three-decoupled-discovery-indices)
 - [How It Works — The Six Analytical Engines](#-how-it-works--the-six-analytical-engines)
-  - [Engine 1 · Habitability Scorer (v5.0.0)](#engine-1--habitability-scorer)
+  - [Engine 1 · Habitability Scorer (v5.2.0)](#engine-1--habitability-scorer)
   - [Engine 2 · Orbital Gap Candidate Generator (v3.1.0)](#engine-2--orbital-gap-candidate-generator)
   - [Engine 3 · Biosignature Screening Engine (v3.0.0)](#engine-3--biosignature-screening-engine)
   - [Engine 4 · Anomaly Detector (v1.0.0)](#engine-4--anomaly-detector)
@@ -155,29 +155,29 @@ Each engine is a standalone Python script that reads from and writes to the shar
 
 ### Engine 1 · Habitability Scorer
 
-> `modules/habitability_scorer.py` · v5.0.0
+> `modules/habitability_scorer.py` · v5.2.0
 
-Scores confirmed planets through a three-stage pipeline: **Physical Earth Similarity**, **Environmental Safety (with Bayesian Priors)**, and a **Terrestrial Surface Gate** grounded in the Fulton et al. (2017) radius valley.
+Scores confirmed planets through decoupled **Kopparapu Habitable-Zone Flux Membership**, **Structural Earth Similarity**, and **Environmental Safety (with Bayesian Priors)**, gated by an explicit continuous **Terrestrial Surface Gate** ($P_{\text{rocky}}$) grounded in the Fulton et al. (2017) radius valley. Classic 4-term Schulze-Makuch ESI (`similarity_score`) is preserved separately without polluting the composite score.
 
 <details>
-<summary><b>Track 1 — Earth Similarity Index (ESI)</b> &nbsp;·&nbsp; <i>click to expand</i></summary>
+<summary><b>Track 1 — Classic 4-Term ESI (Standalone) vs. 3-Term Structural ESI</b> &nbsp;·&nbsp; <i>click to expand</i></summary>
 
 <br>
 
-Geometric mean of four physical parameters, following Schulze-Makuch et al. (2011):
+Geometric mean following Schulze-Makuch et al. (2011):
 
 $$\text{ESI} = \prod_{i=1}^{n} \left( 1 - \left| \frac{x_i - x_0}{x_i + x_0} \right| \right)^{w_i / n}$$
 
-| Parameter | Earth Reference | Weight |
-|:---|:---|---:|
-| Radius | 1.0 R⊕ | 0.57 |
-| Bulk Density | 1.0 ρ⊕ | 1.07 |
-| Escape Velocity | 1.0 v⊕ | 0.70 |
-| Equilibrium Temp | 255 K | 5.58 |
+| Parameter | Earth Reference | Weight | Used In |
+|:---|:---|---:|:---|
+| Radius | 1.0 R⊕ | 0.57 | Standalone ESI & Structural ESI |
+| Bulk Density | 1.0 ρ⊕ | 1.07 | Standalone ESI & Structural ESI |
+| Escape Velocity | 1.0 v⊕ | 0.70 | Standalone ESI & Structural ESI |
+| Equilibrium Temp | 255 K | 5.58 | **Standalone Classic ESI only** |
 
-- Bulk density and escape velocity are derived from radius + mass when available.
-- If mass is missing, empirical mass-radius relations ($M \sim R^{3.5}$ for rocky / $M \sim R^{2.06}$ for gaseous) are applied so the 4-component exponent normalization ($w_i / 4$) remains invariant and does not artificially double thermal penalties. Planets scored with imputed mass are explicitly flagged with `is_imputed: true`.
-- Implausible mass values (mass > 10 × R^2.5 — likely upper limits, not measurements) are treated as missing.
+- **Decoupling thermal dominance:** Removing equilibrium temperature ($w = 5.58$) from the composite interior term (`compute_structural_esi`) ensures hot planets outside the Kopparapu habitable zone cannot achieve artificially high composite habitability scores via archive $T_{\text{eq}}$ matching alone, while preserving classic 4-term ESI (`similarity_score`) for independent UPR benchmarking.
+- **Provenance & Limit Gating:** Values carrying non-zero archive limit flags ($\pm 1$) are treated as unmeasured (`None`) and never feed downstream density estimates. If measured mass is unavailable or imputed (`M-R relationship`, `unknown`), mass is estimated from valid non-limit radius strictly for ESI density/escape normalization and flagged via `mass_estimated_for_esi`.
+- **Monte Carlo IQR Provenance Gate:** Deterministic 100-trial $\text{IQR} = Q_{75} - Q_{25}$ is propagated **only when both radius and mass are empirically measured with known provenance** (preferring catalog DB error bars, then uncertainty tables, else 30% fallback); any estimated, imputed, limit, or unknown-provenance pair reports `composite_score_iqr` as `None` (`unknown`) so estimates never yield narrower uncertainty intervals than measurements.
 
 </details>
 
@@ -192,7 +192,7 @@ $$\text{Safety} = 0.45 \cdot \text{XUV Escape} + 0.30 \cdot \text{Tidal Lock} + 
 
 | Factor | Weight | Logic |
 |:---|---:|:---|
-| **XUV Escape (Retention)** | 0.45 | Energy-limited hydrodynamic escape over time (Luger & Barnes 2015). Atmosphere stripping is the primary failure mode for habitable-zone planets around active M dwarfs. |
+| **XUV Escape (Retention)** | 0.45 | Energy-limited hydrodynamic escape over time (Luger & Barnes 2015) computed in `modules/xuv_physics.py` using true incident bolometric flux $F_{\text{bol}} = S_{\text{eff}} S_0$ ($S_0 = 1361.0\text{ W/m}^2$, IAU 2015 Res B3), with **no equilibrium-temperature / Bond-albedo fallback**. |
 | **Tidal locking** | 0.30 | Timescale proxy $\tau_{\text{lock}} \propto a^6 / (M_\star^2 R_p^5)$. Close-in planets are penalized for severe permanent day/night temperature splits. |
 | **Eccentricity** | 0.15 | $\exp(-2.057 \cdot e^2)$. High orbital eccentricity drives extreme seasonal climate instability. |
 | **Stellar age** | 0.10 | Inverse-sqrt magnetic activity proxy. Young stars drive violent coronal mass ejections and flare activity. |
@@ -217,16 +217,16 @@ We implement an explicit continuous logistic surface gate:
 
 $$P_{\text{rocky}}(R_p, M_p) = \frac{1}{1 + \exp\left(\frac{R_p - 1.80\,R_\oplus}{0.12}\right)}$$
 
-- **Density check**: When measured mass is present, if bulk density $\rho = M_p / R_p^3 \ge 0.8\,\rho_\oplus$ and $R_p \le 1.8\,R_\oplus$, $P_{\text{rocky}} = 0.95$. If $\rho < 0.5\,\rho_\oplus$, the planet is heavily penalized via a steep gas-envelope gate centered at $1.50\,R_\oplus$.
+- **Density check**: Boosts ($1.95\,R_\oplus$ midpoint) for dense rocky planets ($\rho \ge 0.8\,\rho_\oplus$) or gas-penalizes ($1.50\,R_\oplus$ midpoint) for $\rho < 0.5\,\rho_\oplus$ apply **only when both radius and mass are empirical non-limit measurements with verified provenance** (`Msini` can boost high minimum density $\rho_{\min} \ge 0.8$ but never gas-penalizes).
 - This surface gate directly resolves false positives where gaseous sub-Neptunes (such as K2-332 b or Kepler-22 b) ranked high merely because their equilibrium temperatures matched Earth's.
 
 </details>
 
-$$\mathbf{\text{Composite Habitability}} = \Big(0.70 \cdot \text{ESI} + 0.30 \cdot \text{Safety}\Big) \times P_{\text{rocky}}(R_p, M_p)$$
+$$\mathbf{\text{Composite Habitability}} = \Big(0.50 \cdot \text{HZ} + 0.20 \cdot \text{ESI}_{\text{struct}} + 0.30 \cdot \text{Safety}\Big) \times P_{\text{rocky}}(R_p, M_p)$$
 
 > [!WARNING]
-> **Scientific Caveat — Triage Heuristics & Mass Imputation:**  
-> The $0.70 / 0.30$ habitability/safety split and risk weights ($0.45/0.30/0.15/0.10$) are expert-guided triage heuristics, not posterior probabilities fitted to atmospheric observations. When planetary mass is unmeasured (common in transit-only discoveries), mass is imputed from empirical mass-radius relations and explicitly labeled in the database and UI (`is_imputed: true`). Every score includes a 100-trial deterministic Monte Carlo IQR ($\pm \text{IQR} = Q_{75} - Q_{25}$) sampled over measured parameter error distributions (tracked in `planet_uncertainties.csv`), with transparent audit tracking (`measured` vs `default_30pct_fallback`).
+> **Scientific Caveat — Triage Heuristics, HZ Domain Bounds & Mass Imputation:**  
+> The $0.50 / 0.20 / 0.30$ weights and environmental risk weights ($0.45/0.30/0.15/0.10$) are expert-guided triage heuristics, not posterior probabilities fitted to atmospheric observations. Kopparapu et al. (2013) HZ membership (`1.0` conservative, `0.5` optimistic, `0.0` outside) is evaluated strictly within $T_{\text{eff}} \in [2600\text{ K}, 7200\text{ K}]$; host stars below $2600\text{ K}$ (including TRAPPIST-1 at $2566\text{ K}$) return `hz_score = None` (`composite_score = None`) rather than extrapolating out-of-domain polynomials, while their standalone Classic ESI remains populated. Non-empirical mass or radius values return `composite_score_iqr = None` (`unknown`).
 
 <br>
 
@@ -382,15 +382,15 @@ Exo evaluates its pipelines against **four database-backed validation tracks** r
 | Track | Benchmark Name | Primary Metric | Expected / Target | Actual Empirical Result | Status |
 |:---|:---|:---|:---:|:---:|:---:|
 | **Track 1** | **UPR ESI Benchmark Correlation** | Pearson $r$ / Spearman $\rho$ | $r \ge 0.70$ / $\rho \ge 0.80$ | **$r = 0.772$, $\rho = 0.838$** | **PASS** |
-| **Track 2** | **Geometric Observability Power** | Logistic Regression Odds Ratio (JWST Cycles 1–3) | $\text{OR} \ge 2.00$ ($p < 10^{-4}$) | **$\text{OR} = 2.69$** ($95\%\text{ CI: } [2.43, 2.98], \mathbf{p = 5.04 \times 10^{-80}}$) | **PASS** |
-| **Track 3** | **Historical JWST Selection Independence** | Equivalence Testing on Physical Triage OR | $\text{OR} \in [0.70, 1.45]$ | **$\text{OR} = 1.22$** ($95\%\text{ CI: } [1.05, 1.41], p = 0.0093$) | **PASS** |
-| **Track 4** | **Solar System Sanity Controls** | Descending Monotonicity (Earth > Mars > Venus > Jupiter) | $100\%$ assertions pass | **Earth (0.868) > Mars (0.745) > Venus (0.406) > Jupiter (0.000)** | **PASS** |
+| **Track 2** | **Geometric Observability Power** | Logistic Regression Odds Ratio (JWST Cycles 1–3) | $\text{OR} \ge 2.00$ ($p < 10^{-4}$) | **$\text{OR} = 2.74$** ($95\%\text{ CI: } [2.43, 3.10], \mathbf{p = 5.50 \times 10^{-60}}$) | **PASS** |
+| **Track 3** | **Historical JWST Selection Independence** | Equivalence Testing on Physical Triage OR | $\text{OR} \in [0.70, 1.45]$ | **$\text{OR} = 1.16$** ($95\%\text{ CI: } [0.99, 1.36], p = 0.0732$) | **PASS** |
+| **Track 4** | **Solar System Sanity Controls** | Descending Monotonicity (Earth > Mars > Venus > Jupiter) | $100\%$ assertions pass | **Earth (0.944) > Mars (0.910) > Venus (0.428) > Jupiter (0.000)** | **PASS** |
 
 ### Key Validation Findings
 1. **JWST Target Allocation is Driven by Observability, Not Habitability:**  
-   Our multivariate logistic regression across 4,611 pre-2023 confirmed exoplanets demonstrates that approved JWST targets are selected predominantly by transmission spectroscopic SNR (Track 2: $\text{Adjusted OR} = 2.69, p = 5.04\times 10^{-80}$; $88.0\%$ of approved targets occupy the top observability quintile).
+   Our multivariate logistic regression across 5,587 pre-2023 confirmed exoplanets ($N=202$ JWST targets) demonstrates that approved JWST targets are selected predominantly by transmission spectroscopic SNR (Track 2: $\text{Adjusted OR} = 2.74, p = 5.50\times 10^{-60}$).
 2. **Physical Habitability is Free from Selection Circularity:**  
-   Selection equivalence testing (Track 3) proves that Physical Triage sits squarely within equivalence bounds $[0.70, 1.45]$, confirming that intrinsic habitability metrics do not merely mirror telescope allocation history.
+   Selection equivalence testing (Track 3) proves that Physical Triage sits squarely within equivalence bounds $[0.70, 1.45]$ ($\text{OR} = 1.160$, $95\%\text{ CI } [0.986, 1.365]$), confirming that intrinsic habitability metrics do not mirror telescope allocation history.
 3. **Reproducing Validation Runs:**  
    Execute the live database audit runner:
    ```bash
@@ -454,7 +454,7 @@ flowchart TD
 
     subgraph Engines["Scientific Engines"]
         HAB["Habitability Scorer
-v5.0.0"]
+v5.2.0"]
         OGP["Orbital Gap Candidate Gen
 v3.1.0"]
         BIO["Biosignature Screening
@@ -564,7 +564,8 @@ Exo/
 │   └── ingest_to_db.py             # Bulk CSV bootstrap ingestor
 │
 ├── modules/                        # Scientific engines
-│   ├── habitability_scorer.py      #  ↳ ESI + environmental risk + Fulton gate (v5.0.0)
+│   ├── habitability_scorer.py      #  ↳ Decoupled HZ + Structural ESI + risk + Fulton gate (v5.2.0)
+│   ├── xuv_physics.py              #  ↳ Shared Luger & Barnes XUV loss using S_eff * 1361 W/m^2
 │   ├── orbital_gap_predictor.py    #  ↳ Hill radius gaps + REBOUND N-body (v3.1.0)
 │   ├── biosignature_detector.py    #  ↳ GP continuum + HITRAN GLS unmixing (v3.0.0)
 │   ├── anomaly_detector.py         #  ↳ Zeng curves, ecc/density outliers (v1.0.0)
@@ -587,7 +588,7 @@ Exo/
 │   ├── scheduler.py                #  ↳ Prefect flows + cron schedules
 │   └── celery_worker.py            #  ↳ Async task runner
 │
-├── tests/                          # Automated Pytest suite (187 tests)
+├── tests/                          # Automated Pytest suite (419 tests)
 ├── web/                            # React + Vite + TypeScript dashboard
 ├── alembic/                        # Database migrations
 ├── docker-compose.yml              # Full stack definition
