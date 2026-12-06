@@ -61,6 +61,7 @@ jobs:
       - name: Run tests
         env:
           DATABASE_URL: postgresql://test:test@localhost:5432/testdb
+          TEST_DATABASE_URL: postgresql://test:test@localhost:5432/testdb
         run: python -m pytest tests/ -v --tb=short
 
   frontend:

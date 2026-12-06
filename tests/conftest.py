@@ -20,8 +20,8 @@ def pytest_configure(config):
     for d in ["outputs/retrievals", "outputs/replays", "outputs/snapshots"]:
         (PROJECT_ROOT / d).mkdir(parents=True, exist_ok=True)
 
-    # Set dummy DB URL if not set
-    os.environ.setdefault("DATABASE_URL", "postgresql+asyncpg://test:test@localhost:5432/testdb")
+    # Always override DATABASE_URL with the dummy test URL so unit tests never inherit a real/prod DB
+    os.environ["DATABASE_URL"] = "postgresql+asyncpg://test:test@localhost:5432/testdb"
 
     # Mock heavy native dependencies only if not installed in the test env
     try:

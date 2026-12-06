@@ -47,7 +47,13 @@ def new_id(): return str(uuid.uuid4())
 def now_utc(): return datetime.now(timezone.utc)
 def log(msg): print(f"  {datetime.now(timezone.utc).strftime('%H:%M:%S')}  {msg}")
 
-from modules.utils import nv
+from modules.utils import (
+    is_limit_flag,
+    is_truthy_flag,
+    nv,
+    parse_raw_source,
+    val_or_none_if_limit,
+)
 
 
 # ── Zeng et al. 2016 composition curves ──────────────────────────────────────
@@ -168,11 +174,13 @@ def fetch_planet_data(session):
             MAX(CASE WHEN pp.param_name='radius_earth'      THEN pp.value END) AS radius_earth,
             MAX(CASE WHEN pp.param_name='radius_earth'      THEN pp.is_imputed::int END) AS is_radius_imputed,
             MAX(CASE WHEN pp.param_name='radius_earth'      THEN (pp.raw_source->>'limit_flag')::int END) AS radius_earth_lim,
+            MAX(CASE WHEN pp.param_name='radius_earth'      THEN pp.raw_source::text END) AS radius_raw_source,
             MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.value END) AS mass_earth,
             MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.is_imputed::int END) AS is_imputed,
             MAX(CASE WHEN pp.param_name='mass_earth'        THEN (pp.raw_source->>'limit_flag')::int END) AS mass_earth_lim,
             MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.raw_source::text END) AS mass_raw_source,
             MAX(CASE WHEN pp.param_name='density_earth'     THEN pp.value END) AS density_earth,
+            MAX(CASE WHEN pp.param_name='density_earth'     THEN (pp.raw_source->>'limit_flag')::int END) AS density_earth_lim,
             MAX(CASE WHEN pp.param_name='eccentricity'      THEN pp.value END) AS eccentricity,
             MAX(CASE WHEN pp.param_name='eccentricity'      THEN (pp.raw_source->>'limit_flag')::int END) AS eccentricity_lim,
             MAX(CASE WHEN pp.param_name='period_days'       THEN pp.value END) AS period_days,
@@ -189,8 +197,9 @@ def fetch_planet_data(session):
     """)).fetchall()
     return pd.DataFrame(rows, columns=[
         "planet_id", "planet_name", "discovery_method",
-        "radius_earth", "is_radius_imputed", "radius_earth_lim",
-        "mass_earth", "is_imputed", "mass_earth_lim", "mass_raw_source", "density_earth",
+        "radius_earth", "is_radius_imputed", "radius_earth_lim", "radius_raw_source",
+        "mass_earth", "is_imputed", "mass_earth_lim", "mass_raw_source",
+        "density_earth", "density_earth_lim",
         "eccentricity", "eccentricity_lim",
         "period_days", "period_days_lim",
         "eq_temperature_k", "eq_temperature_lim",
@@ -204,26 +213,62 @@ def fetch_planet_data(session):
 MASS_HARD_CAP = 3000.0        # > ~10 Mjup = brown dwarf or data error
 MASS_RADIUS_RATIO_CAP = 100.0 # max plausible M/R^3 ratio (100x Earth density)
 
+
+def _has_verified_mr_provenance(row) -> bool:
+    """
+    True only when BOTH mass and radius are empirical measurements with known provenance
+    (excludes imputed M-R masses, Msini minimum masses, estimated radii, limit flags, and unknown provenance).
+    """
+    if is_truthy_flag(row.get("is_imputed")) or is_truthy_flag(row.get("is_radius_imputed")):
+        return False
+    if is_limit_flag(row.get("mass_earth_lim")) or is_limit_flag(row.get("radius_earth_lim")):
+        return False
+
+    rad_raw = parse_raw_source(row.get("radius_raw_source"))
+    if not rad_raw:
+        return False
+    if is_truthy_flag(rad_raw.get("is_radius_imputed")) or (
+        rad_raw.get("pl_rade_reflink") and "Calculated Value" in str(rad_raw.get("pl_rade_reflink"))
+    ):
+        return False
+    if is_limit_flag(rad_raw.get("limit_flag")):
+        return False
+
+    raw_mass_field = row.get("mass_raw_source") if "mass_raw_source" in row else row.get("raw_source")
+    mass_raw = parse_raw_source(raw_mass_field)
+    if not mass_raw:
+        return False
+    if is_truthy_flag(mass_raw.get("is_minimum_mass")) or is_limit_flag(mass_raw.get("limit_flag")):
+        return False
+    if mass_raw.get("pl_bmassprov") not in ("Mass", "Msin(i)/sin(i)"):
+        return False
+    return True
+
+
 def detect_mass_radius_anomalies(df, mass_errors, threshold=3.0):
     """
     Flag planets deviating from ALL Zeng composition curves by >threshold sigma.
     Uses actual per-planet mass uncertainties where available.
+    Excludes imputed, minimum (Msini), limit masses/radii, estimated radii, and unknown provenance.
     """
-    subset = df.dropna(subset=["radius_earth", "mass_earth"])
-    # Only consider planets < 4 R_earth (composition curves are not valid for gas giants)
-    subset = subset[subset["radius_earth"] < 4.0]
-    subset = subset[subset["mass_earth"] < 50.0]
-    # Pre-filter: exclude data errors
-    subset = subset[subset["mass_earth"] <= MASS_HARD_CAP]
-    # Exclude physically impossible mass/radius ratios (> 100x theoretical max density)
-    subset = subset[(subset["mass_earth"] / subset["radius_earth"]**3) <= MASS_RADIUS_RATIO_CAP]
-
+    n_candidates = 0
     n_with_err = 0
     n_direct = 0
     anomalies = []
-    for _, row in subset.iterrows():
+    for _, row in df.iterrows():
+        if not _has_verified_mr_provenance(row):
+            continue
+        r = val_or_none_if_limit(row.get("radius_earth"), row.get("radius_earth_lim"))
+        m = val_or_none_if_limit(row.get("mass_earth"), row.get("mass_earth_lim"))
+        if r is None or m is None or r <= 0 or m <= 0:
+            continue
+        # Only consider planets < 4 R_earth (composition curves are not valid for gas giants)
+        if r >= 4.0 or m >= 50.0 or m > MASS_HARD_CAP or (m / (r ** 3)) > MASS_RADIUS_RATIO_CAP:
+            continue
+
+        n_candidates += 1
         pname = row["planet_name"]
-        method = row["discovery_method"] or ""
+        method = row.get("discovery_method") or ""
         is_direct = method in DIRECT_MASS_METHODS
         mass_err = mass_errors.get(pname)
 
@@ -233,11 +278,10 @@ def detect_mass_radius_anomalies(df, mass_errors, threshold=3.0):
             n_direct += 1
 
         sigma, nearest = distance_to_composition(
-            row["radius_earth"], row["mass_earth"],
-            mass_err=mass_err, is_direct_mass=is_direct
+            r, m, mass_err=mass_err, is_direct_mass=is_direct
         )
         if sigma is not None and sigma >= threshold:
-            log_r = math.log10(row["radius_earth"])
+            log_r = math.log10(r)
             expected_mass = 10 ** zeng_earth_like(log_r)
             err_str = f"{mass_err:.1f}" if mass_err else "none"
             anomalies.append({
@@ -246,7 +290,7 @@ def detect_mass_radius_anomalies(df, mass_errors, threshold=3.0):
                 "anomaly_type":    "mass_radius_outlier",
                 "deviation_sigma": sigma,
                 "expected_value":  round(expected_mass, 3),
-                "observed_value":  round(row["mass_earth"], 3),
+                "observed_value":  round(m, 3),
                 "unit":            "mass_earth",
                 "model_reference": ZENG_DOI,
                 "nearest_curve":   nearest,
@@ -254,7 +298,7 @@ def detect_mass_radius_anomalies(df, mass_errors, threshold=3.0):
                 "is_direct":       is_direct,
             })
 
-    log(f"Candidates: {len(subset)} (with errors: {n_with_err}, direct mass: {n_direct})")
+    log(f"Candidates: {n_candidates} (with errors: {n_with_err}, direct mass: {n_direct})")
     return anomalies
 
 
@@ -266,17 +310,21 @@ def detect_ecc_period_anomalies(df, period_threshold=10.0, ecc_threshold=0.3):
     """
     Flag short-period planets with anomalously high eccentricity.
     Tidal circularization should make P < 10d planets nearly circular.
+    Excludes planets with active limit flags on period_days or eccentricity.
     """
-    subset = df.dropna(subset=["eccentricity", "period_days"])
-    subset = subset[(subset["period_days"] < period_threshold) &
-                    (subset["eccentricity"] > ecc_threshold)]
-
     anomalies = []
-    for _, row in subset.iterrows():
+    for _, row in df.iterrows():
+        p = val_or_none_if_limit(row.get("period_days"), row.get("period_days_lim"))
+        e = val_or_none_if_limit(row.get("eccentricity"), row.get("eccentricity_lim"))
+        if p is None or e is None:
+            continue
+        if p >= period_threshold or e <= ecc_threshold:
+            continue
+
         # Rough sigma: how many sigma above the expected ~0.05 circular orbit
         expected_ecc = 0.05
         ecc_spread = 0.08  # typical scatter for short-period planets
-        sigma = (row["eccentricity"] - expected_ecc) / ecc_spread
+        sigma = (e - expected_ecc) / ecc_spread
 
         anomalies.append({
             "planet_id":       row["planet_id"],
@@ -284,8 +332,8 @@ def detect_ecc_period_anomalies(df, period_threshold=10.0, ecc_threshold=0.3):
             "anomaly_type":    "ecc_period_unstable",
             "deviation_sigma": round(sigma, 2),
             "expected_value":  expected_ecc,
-            "observed_value":  round(row["eccentricity"], 4),
-            "period_days":     round(float(row["period_days"]), 4),
+            "observed_value":  round(e, 4),
+            "period_days":     round(float(p), 4),
             "unit":            "eccentricity",
             "model_reference": WINN_DOI,
         })
@@ -305,31 +353,27 @@ RADIUS_BINS = [
 def detect_density_outliers(df, threshold=3.0):
     """Flag planets whose density deviates >3 sigma from their type group mean.
     Excludes planets with imputed mass (M-R relationship), minimum mass (Msini),
-    or unknown provenance to avoid circular or false-positive outlier flags."""
-    subset = df.dropna(subset=["density_earth", "radius_earth"]).copy()
+    estimated radius, limit values, or unknown provenance to avoid false-positive flags."""
+    eligible_rows = []
+    for _, row in df.iterrows():
+        if not _has_verified_mr_provenance(row):
+            continue
+        if is_limit_flag(row.get("density_earth_lim")):
+            continue
+        r = val_or_none_if_limit(row.get("radius_earth"), row.get("radius_earth_lim"))
+        d = val_or_none_if_limit(row.get("density_earth"), row.get("density_earth_lim"))
+        if r is None or d is None:
+            continue
+        eligible_rows.append({
+            "planet_id": row["planet_id"],
+            "planet_name": row["planet_name"],
+            "radius_earth": float(r),
+            "density_earth": float(d),
+        })
 
-    # Filter out imputed M-R mass, calculated radius, limits, Msini, and unknown provenance
-    def is_eligible_density(row):
-        if bool(row.get("is_imputed")) or bool(row.get("is_radius_imputed")):
-            return False
-        if row.get("mass_earth_lim") not in (0, None, "0") or row.get("radius_earth_lim") not in (0, None, "0"):
-            return False
-        raw_src = row.get("mass_raw_source")
-        if not raw_src:
-            return False
-        import json
-        try:
-            data = json.loads(raw_src) if isinstance(raw_src, str) else raw_src
-            if data.get("is_minimum_mass"):
-                return False
-            prov = data.get("pl_bmassprov")
-            if prov not in ("Mass", "Msin(i)/sin(i)"):
-                return False
-        except Exception:
-            return False
-        return True
-
-    subset = subset[subset.apply(is_eligible_density, axis=1)]
+    if not eligible_rows:
+        return []
+    subset = pd.DataFrame(eligible_rows)
 
     # Assign type bins
     def get_type(r):

@@ -29,24 +29,32 @@ SOLAR_SYSTEM = {
         "mass_solar": 1.0, "teff_best_k": 5778, "eccentricity": 0.017,
         "radius_earth": 1.0, "mass_earth": 1.0, "eq_temperature_k": 255,
         "age_gaia_gyr": 4.6, "age_nasa_gyr": None,
+        "raw_source": '{"pl_bmassprov": "Mass", "limit_flag": 0}',
+        "radius_raw_source": '{"limit_flag": 0}',
     },
     "Venus": {
         "semi_major_axis_au": 0.723, "luminosity_solar": 0.0, "period_days": 224.7,
         "mass_solar": 1.0, "teff_best_k": 5778, "eccentricity": 0.007,
         "radius_earth": 0.949, "mass_earth": 0.815, "eq_temperature_k": 735,
         "age_gaia_gyr": 4.6, "age_nasa_gyr": None,
+        "raw_source": '{"pl_bmassprov": "Mass", "limit_flag": 0}',
+        "radius_raw_source": '{"limit_flag": 0}',
     },
     "Mars": {
         "semi_major_axis_au": 1.524, "luminosity_solar": 0.0, "period_days": 687.0,
         "mass_solar": 1.0, "teff_best_k": 5778, "eccentricity": 0.093,
         "radius_earth": 0.532, "mass_earth": 0.107, "eq_temperature_k": 210,
         "age_gaia_gyr": 4.6, "age_nasa_gyr": None,
+        "raw_source": '{"pl_bmassprov": "Mass", "limit_flag": 0}',
+        "radius_raw_source": '{"limit_flag": 0}',
     },
     "Jupiter": {
         "semi_major_axis_au": 5.203, "luminosity_solar": 0.0, "period_days": 4333,
         "mass_solar": 1.0, "teff_best_k": 5778, "eccentricity": 0.049,
         "radius_earth": 11.21, "mass_earth": 317.8, "eq_temperature_k": 110,
         "age_gaia_gyr": 4.6, "age_nasa_gyr": None,
+        "raw_source": '{"pl_bmassprov": "Mass", "limit_flag": 0}',
+        "radius_raw_source": '{"limit_flag": 0}',
     },
 }
 

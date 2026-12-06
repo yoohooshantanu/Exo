@@ -21,6 +21,277 @@ SessionLocal = sessionmaker(bind=engine)
 
 def new_id(): return str(uuid.uuid4())
 
+MANAGED_PLANET_PARAMS = (
+    "radius_earth",
+    "mass_earth",
+    "period_days",
+    "semi_major_axis_au",
+    "eccentricity",
+    "eq_temperature_k",
+)
+MANAGED_STAR_PARAMS = (
+    "radius_solar",
+    "teff_best_k",
+    "log10_luminosity_solar",
+    "mass_solar",
+    "age_nasa_gyr",
+)
+
+
+def ingest_catalog_records(session, data, run_id: str, retire_unseen: bool = False) -> dict:
+    """
+    Ingest NASA Exoplanet Archive records into stars, planets, planet_parameters, and star_parameters.
+
+    - Inserts new default rows and retires prior default rows for updated parameters.
+    - When NASA returns NULL/NaN for a managed parameter on an existing planet or star,
+      explicitly retires the stale active default row (is_default=false, valid_to=now).
+    - When retire_unseen=True (full catalog refresh), also retires active default rows for
+      managed parameters on records absent from the snapshot.
+    """
+    stars_cache = {r[0]: str(r[1]) for r in session.execute(text("SELECT hip_name, star_id FROM stars")).fetchall()}
+    planets_cache = {r[0]: str(r[1]) for r in session.execute(text("SELECT planet_name, planet_id FROM planets")).fetchall()}
+
+    records_affected = 0
+    new_stars = []
+    new_planets = []
+    planet_params = []
+    star_params = []
+    seen_planet_slots = set()
+    seen_star_slots = set()
+
+    def is_missing_num(value) -> bool:
+        if value is None:
+            return True
+        if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+            return True
+        return False
+
+    def add_param(lst, id_col, obj_id, param_name, value, unit, err1=None, err2=None, is_imputed=False, raw_source=None):
+        if is_missing_num(value):
+            return
+        u_upper = abs(float(err1)) if not is_missing_num(err1) else None
+        u_lower = abs(float(err2)) if not is_missing_num(err2) else None
+        lst.append({
+            id_col: obj_id,
+            "rid": run_id,
+            "pname": param_name,
+            "val": float(value),
+            "unit": unit,
+            "u_upper": u_upper,
+            "u_lower": u_lower,
+            "is_imp": is_imputed,
+            "raw_src": json.dumps(raw_source) if raw_source else None,
+        })
+
+    for row in data:
+        hostname = row.get("hostname")
+        planet_name = row.get("pl_name")
+        if not hostname or not planet_name:
+            continue
+
+        star_id = stars_cache.get(hostname)
+        if not star_id:
+            star_id = new_id()
+            new_stars.append({
+                "sid": star_id,
+                "hn": hostname,
+                "ra": row.get("ra", 0),
+                "dec": row.get("dec", 0),
+                "dist": row.get("sy_dist"),
+            })
+            stars_cache[hostname] = star_id
+
+        planet_id = planets_cache.get(planet_name)
+        if not planet_id:
+            planet_id = new_id()
+            new_planets.append({
+                "pid": planet_id,
+                "sid": star_id,
+                "pn": planet_name,
+                "dm": row.get("discoverymethod"),
+                "dy": row.get("disc_year"),
+            })
+            planets_cache[planet_name] = planet_id
+
+        for pname in MANAGED_PLANET_PARAMS:
+            seen_planet_slots.add((planet_id, pname))
+        for pname in MANAGED_STAR_PARAMS:
+            seen_star_slots.add((star_id, pname))
+
+        rade_reflink = row.get("pl_rade_reflink")
+        is_radius_imputed = bool(rade_reflink and "Calculated Value" in str(rade_reflink))
+        radius_raw = {
+            "limit_flag": row.get("pl_radelim"),
+            "pl_rade_reflink": rade_reflink,
+            "is_radius_imputed": is_radius_imputed,
+        }
+
+        bmassprov = row.get("pl_bmassprov")
+        is_mass_imputed = (bmassprov == "M-R relationship")
+        mass_raw = {
+            "limit_flag": row.get("pl_bmasselim"),
+            "pl_bmassprov": bmassprov,
+            "is_minimum_mass": (bmassprov == "Msini"),
+        }
+
+        add_param(
+            planet_params, "planet_id", planet_id, "radius_earth", row.get("pl_rade"), "Earth Radii",
+            err1=row.get("pl_radeerr1"), err2=row.get("pl_radeerr2"),
+            is_imputed=is_radius_imputed, raw_source=radius_raw,
+        )
+        add_param(
+            planet_params, "planet_id", planet_id, "mass_earth", row.get("pl_bmasse"), "Earth Masses",
+            err1=row.get("pl_bmasseerr1"), err2=row.get("pl_bmasseerr2"),
+            is_imputed=is_mass_imputed, raw_source=mass_raw,
+        )
+        add_param(
+            planet_params, "planet_id", planet_id, "period_days", row.get("pl_orbper"), "Days",
+            err1=row.get("pl_orbpererr1"), err2=row.get("pl_orbpererr2"),
+            raw_source={"limit_flag": row.get("pl_orbperlim")},
+        )
+        add_param(
+            planet_params, "planet_id", planet_id, "semi_major_axis_au", row.get("pl_orbsmax"), "AU",
+            err1=row.get("pl_orbsmaxerr1"), err2=row.get("pl_orbsmaxerr2"),
+            raw_source={"limit_flag": row.get("pl_orbsmaxlim")},
+        )
+        add_param(
+            planet_params, "planet_id", planet_id, "eccentricity", row.get("pl_orbeccen"), "Dimensionless",
+            err1=row.get("pl_orbeccenerr1"), err2=row.get("pl_orbeccenerr2"),
+            raw_source={"limit_flag": row.get("pl_orbeccenlim")},
+        )
+        add_param(
+            planet_params, "planet_id", planet_id, "eq_temperature_k", row.get("pl_eqt"), "K",
+            err1=row.get("pl_eqterr1"), err2=row.get("pl_eqterr2"),
+            raw_source={"limit_flag": row.get("pl_eqtlim")},
+        )
+
+        add_param(
+            star_params, "star_id", star_id, "radius_solar", row.get("st_rad"), "Solar Radii",
+            err1=row.get("st_raderr1"), err2=row.get("st_raderr2"),
+            raw_source={"limit_flag": row.get("st_radlim")},
+        )
+        add_param(
+            star_params, "star_id", star_id, "teff_best_k", row.get("st_teff"), "K",
+            err1=row.get("st_tefferr1"), err2=row.get("st_tefferr2"),
+            raw_source={"limit_flag": row.get("st_tefflim")},
+        )
+        add_param(
+            star_params, "star_id", star_id, "log10_luminosity_solar", row.get("st_lum"), "log10(solar_luminosities)",
+            err1=row.get("st_lumerr1"), err2=row.get("st_lumerr2"),
+            raw_source={"limit_flag": row.get("st_lumlim")},
+        )
+        add_param(
+            star_params, "star_id", star_id, "mass_solar", row.get("st_mass"), "Solar Masses",
+            err1=row.get("st_masserr1"), err2=row.get("st_masserr2"),
+            raw_source={"limit_flag": row.get("st_masslim")},
+        )
+        add_param(
+            star_params, "star_id", star_id, "age_nasa_gyr", row.get("st_age"), "Gyr",
+            err1=row.get("st_ageerr1"), err2=row.get("st_ageerr2"),
+            raw_source={"limit_flag": row.get("st_agelim")},
+        )
+
+        records_affected += 1
+
+    # Deduplicate both planet_params and star_params deterministically keeping the first row
+    deduped_planet_params = {}
+    for pp in planet_params:
+        key = (pp["planet_id"], pp["pname"])
+        if key not in deduped_planet_params:
+            deduped_planet_params[key] = pp
+    planet_params_to_insert = list(deduped_planet_params.values())
+
+    deduped_star_params = {}
+    for sp in star_params:
+        key = (sp["star_id"], sp["pname"])
+        if key not in deduped_star_params:
+            deduped_star_params[key] = sp
+    star_params_to_insert = list(deduped_star_params.values())
+
+    now_ts = datetime.now(timezone.utc)
+
+    if new_stars:
+        session.execute(text("""
+            INSERT INTO stars (star_id, hip_name, ra, dec, distance_pc)
+            VALUES (:sid, :hn, :ra, :dec, :dist)
+        """), new_stars)
+
+    if new_planets:
+        session.execute(text("""
+            INSERT INTO planets (planet_id, star_id, planet_name, status, discovery_method, discovery_year)
+            VALUES (:pid, :sid, :pn, 'confirmed', :dm, :dy)
+        """), new_planets)
+
+    retired_planet_count = 0
+    if seen_planet_slots:
+        res_p_ret = session.execute(text("""
+            UPDATE planet_parameters
+            SET is_default = false, valid_to = :now
+            WHERE planet_id = :planet_id AND param_name = :pname
+              AND is_default = true AND valid_to IS NULL
+        """), [{"planet_id": pid, "pname": pname, "now": now_ts} for pid, pname in seen_planet_slots])
+        retired_planet_count += res_p_ret.rowcount or 0
+
+    if planet_params_to_insert:
+        session.execute(text("""
+            INSERT INTO planet_parameters (
+                planet_id, run_id, param_name, value, unit,
+                uncertainty_upper, uncertainty_lower, is_imputed, raw_source, is_default
+            )
+            VALUES (
+                :planet_id, :rid, :pname, :val, :unit,
+                :u_upper, :u_lower, :is_imp, CAST(:raw_src AS jsonb), true
+            )
+        """), planet_params_to_insert)
+
+    retired_star_count = 0
+    if seen_star_slots:
+        res_s_ret = session.execute(text("""
+            UPDATE star_parameters
+            SET is_default = false, valid_to = :now
+            WHERE star_id = :star_id AND param_name = :pname
+              AND is_default = true AND valid_to IS NULL
+        """), [{"star_id": sid, "pname": pname, "now": now_ts} for sid, pname in seen_star_slots])
+        retired_star_count += res_s_ret.rowcount or 0
+
+    if star_params_to_insert:
+        session.execute(text("""
+            INSERT INTO star_parameters (
+                star_id, run_id, param_name, value, unit,
+                uncertainty_upper, uncertainty_lower, is_imputed, raw_source, is_default
+            )
+            VALUES (
+                :star_id, :rid, :pname, :val, :unit,
+                :u_upper, :u_lower, :is_imp, CAST(:raw_src AS jsonb), true
+            )
+        """), star_params_to_insert)
+
+    if retire_unseen:
+        res_p_unseen = session.execute(text("""
+            UPDATE planet_parameters
+            SET is_default = false, valid_to = :now
+            WHERE param_name = ANY(CAST(:managed AS text[]))
+              AND is_default = true AND valid_to IS NULL
+              AND run_id != CAST(:rid AS uuid)
+        """), {"managed": list(MANAGED_PLANET_PARAMS), "rid": run_id, "now": now_ts})
+        retired_planet_count += res_p_unseen.rowcount or 0
+
+        res_s_unseen = session.execute(text("""
+            UPDATE star_parameters
+            SET is_default = false, valid_to = :now
+            WHERE param_name = ANY(CAST(:managed AS text[]))
+              AND is_default = true AND valid_to IS NULL
+              AND run_id != CAST(:rid AS uuid)
+        """), {"managed": list(MANAGED_STAR_PARAMS), "rid": run_id, "now": now_ts})
+        retired_star_count += res_s_unseen.rowcount or 0
+
+    return {
+        "records_affected": records_affected,
+        "retired_planet_params": retired_planet_count,
+        "retired_star_params": retired_star_count,
+    }
+
+
 def run_ingestion(limit=None):
     session = SessionLocal()
     print("Starting NASA Exoplanet Archive Ingestion...")
@@ -57,177 +328,9 @@ def run_ingestion(limit=None):
             data = json.loads(response.read().decode())
             
         print(f"Fetched {len(data)} records from NASA Exoplanet Archive.")
-        
-        # We need a quick cache of existing stars and planets to avoid constant SELECTs
-        stars_cache = {}
-        planets_cache = {}
-        
-        # Load existing stars
-        existing_stars = session.execute(text("SELECT hip_name, star_id FROM stars")).fetchall()
-        for r in existing_stars:
-            stars_cache[r[0]] = str(r[1])
-            
-        # Load existing planets
-        existing_planets = session.execute(text("SELECT planet_name, planet_id FROM planets")).fetchall()
-        for r in existing_planets:
-            planets_cache[r[0]] = str(r[1])
-            
-        records_affected = 0
-        
-        new_stars = []
-        new_planets = []
-        planet_params = []
-        star_params = []
-        
-        for row in data:
-            hostname = row.get('hostname')
-            planet_name = row.get('pl_name')
-            
-            if not hostname or not planet_name: continue
-            
-            # 1. Star
-            star_id = stars_cache.get(hostname)
-            if not star_id:
-                star_id = new_id()
-                new_stars.append({
-                    "sid": star_id, "hn": hostname, 
-                    "ra": row.get('ra', 0), "dec": row.get('dec', 0), "dist": row.get('sy_dist')
-                })
-                stars_cache[hostname] = star_id
-            
-            # 2. Planet
-            planet_id = planets_cache.get(planet_name)
-            if not planet_id:
-                planet_id = new_id()
-                new_planets.append({
-                    "pid": planet_id, "sid": star_id, "pn": planet_name,
-                    "dm": row.get('discoverymethod'), "dy": row.get('disc_year')
-                })
-                planets_cache[planet_name] = planet_id
-                
-            def add_param(lst, id_col, obj_id, param_name, value, unit, err1=None, err2=None, is_imputed=False, raw_source=None):
-                if value is None or (isinstance(value, float) and math.isnan(value)): return
-                u_upper = abs(float(err1)) if (err1 is not None and not (isinstance(err1, float) and math.isnan(err1))) else None
-                u_lower = abs(float(err2)) if (err2 is not None and not (isinstance(err2, float) and math.isnan(err2))) else None
-                lst.append({
-                    id_col: obj_id, "rid": run_id, "pname": param_name, 
-                    "val": float(value), "unit": unit,
-                    "u_upper": u_upper, "u_lower": u_lower,
-                    "is_imp": is_imputed, "raw_src": json.dumps(raw_source) if raw_source else None
-                })
-                
-            # Mass provenance determination
-            # Radius provenance & limit
-            rade_reflink = row.get('pl_rade_reflink')
-            is_radius_imputed = bool(rade_reflink and 'Calculated Value' in str(rade_reflink))
-            radius_raw = {
-                "limit_flag": row.get('pl_radelim'),
-                "pl_rade_reflink": rade_reflink,
-                "is_radius_imputed": is_radius_imputed
-            }
+        summary = ingest_catalog_records(session, data, run_id=run_id, retire_unseen=(limit is None))
+        records_affected = summary["records_affected"]
 
-            # Mass provenance & limit
-            bmassprov = row.get('pl_bmassprov')
-            is_mass_imputed = (bmassprov == 'M-R relationship')
-            mass_raw = {
-                "limit_flag": row.get('pl_bmasselim'),
-                "pl_bmassprov": bmassprov,
-                "is_minimum_mass": (bmassprov == 'Msini')
-            }
-
-            add_param(planet_params, 'planet_id', planet_id, 'radius_earth', row.get('pl_rade'), 'Earth Radii',
-                      err1=row.get('pl_radeerr1'), err2=row.get('pl_radeerr2'),
-                      is_imputed=is_radius_imputed, raw_source=radius_raw)
-            add_param(planet_params, 'planet_id', planet_id, 'mass_earth', row.get('pl_bmasse'), 'Earth Masses',
-                      err1=row.get('pl_bmasseerr1'), err2=row.get('pl_bmasseerr2'),
-                      is_imputed=is_mass_imputed, raw_source=mass_raw)
-            add_param(planet_params, 'planet_id', planet_id, 'period_days', row.get('pl_orbper'), 'Days',
-                      err1=row.get('pl_orbpererr1'), err2=row.get('pl_orbpererr2'),
-                      raw_source={"limit_flag": row.get('pl_orbperlim')})
-            add_param(planet_params, 'planet_id', planet_id, 'semi_major_axis_au', row.get('pl_orbsmax'), 'AU',
-                      err1=row.get('pl_orbsmaxerr1'), err2=row.get('pl_orbsmaxerr2'),
-                      raw_source={"limit_flag": row.get('pl_orbsmaxlim')})
-            add_param(planet_params, 'planet_id', planet_id, 'eccentricity', row.get('pl_orbeccen'), 'Dimensionless',
-                      err1=row.get('pl_orbeccenerr1'), err2=row.get('pl_orbeccenerr2'),
-                      raw_source={"limit_flag": row.get('pl_orbeccenlim')})
-            add_param(planet_params, 'planet_id', planet_id, 'eq_temperature_k', row.get('pl_eqt'), 'K',
-                      err1=row.get('pl_eqterr1'), err2=row.get('pl_eqterr2'),
-                      raw_source={"limit_flag": row.get('pl_eqtlim')})
-            
-            add_param(star_params, 'star_id', star_id, 'radius_solar', row.get('st_rad'), 'Solar Radii',
-                      err1=row.get('st_raderr1'), err2=row.get('st_raderr2'),
-                      raw_source={"limit_flag": row.get('st_radlim')})
-            add_param(star_params, 'star_id', star_id, 'teff_best_k', row.get('st_teff'), 'K',
-                      err1=row.get('st_tefferr1'), err2=row.get('st_tefferr2'),
-                      raw_source={"limit_flag": row.get('st_tefflim')})
-            add_param(star_params, 'star_id', star_id, 'log10_luminosity_solar', row.get('st_lum'), 'log10(solar_luminosities)',
-                      err1=row.get('st_lumerr1'), err2=row.get('st_lumerr2'),
-                      raw_source={"limit_flag": row.get('st_lumlim')})
-            add_param(star_params, 'star_id', star_id, 'mass_solar', row.get('st_mass'), 'Solar Masses',
-                      err1=row.get('st_masserr1'), err2=row.get('st_masserr2'),
-                      raw_source={"limit_flag": row.get('st_masslim')})
-            add_param(star_params, 'star_id', star_id, 'age_nasa_gyr', row.get('st_age'), 'Gyr',
-                      err1=row.get('st_ageerr1'), err2=row.get('st_ageerr2'),
-                      raw_source={"limit_flag": row.get('st_agelim')})
-            
-            records_affected += 1
-
-        # Deduplicate star_params by (star_id, param_name) deterministically keeping the first row
-        # (value and uncertainties are kept together from the exact same row, never picking by precision)
-        deduped_star_params = {}
-        for sp in star_params:
-            key = (sp["star_id"], sp["pname"])
-            if key not in deduped_star_params:
-                deduped_star_params[key] = sp
-        star_params_to_insert = list(deduped_star_params.values())
-
-        # Bulk execute
-        if new_stars:
-            session.execute(text("""
-                INSERT INTO stars (star_id, hip_name, ra, dec, distance_pc)
-                VALUES (:sid, :hn, :ra, :dec, :dist)
-            """), new_stars)
-        
-        if new_planets:
-            session.execute(text("""
-                INSERT INTO planets (planet_id, star_id, planet_name, status, discovery_method, discovery_year)
-                VALUES (:pid, :sid, :pn, 'confirmed', :dm, :dy)
-            """), new_planets)
-
-        if planet_params:
-            session.execute(text("""
-                UPDATE planet_parameters SET is_default = false 
-                WHERE planet_id = :planet_id AND param_name = :pname AND is_default = true
-            """), [{"planet_id": p["planet_id"], "pname": p["pname"]} for p in planet_params])
-            
-            session.execute(text("""
-                INSERT INTO planet_parameters (
-                    planet_id, run_id, param_name, value, unit, 
-                    uncertainty_upper, uncertainty_lower, is_imputed, raw_source, is_default
-                )
-                VALUES (
-                    :planet_id, :rid, :pname, :val, :unit, 
-                    :u_upper, :u_lower, :is_imp, CAST(:raw_src AS jsonb), true
-                )
-            """), planet_params)
-            
-        if star_params_to_insert:
-            session.execute(text("""
-                UPDATE star_parameters SET is_default = false 
-                WHERE star_id = :star_id AND param_name = :pname AND is_default = true
-            """), [{"star_id": p["star_id"], "pname": p["pname"]} for p in star_params_to_insert])
-            
-            session.execute(text("""
-                INSERT INTO star_parameters (
-                    star_id, run_id, param_name, value, unit, 
-                    uncertainty_upper, uncertainty_lower, is_imputed, raw_source, is_default
-                )
-                VALUES (
-                    :star_id, :rid, :pname, :val, :unit, 
-                    :u_upper, :u_lower, :is_imp, CAST(:raw_src AS jsonb), true
-                )
-            """), star_params_to_insert)
-            
         session.execute(text("""
             UPDATE ingestion_runs 
             SET status = 'completed', finished_at = :now, records_affected = :ra
