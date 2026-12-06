@@ -49,17 +49,25 @@ export default function PlanetDetailPanel({ name }: { name: string }) {
 
       <div className="grid grid-cols-2 gap-x-6 gap-y-3">
         {[
-          ['Radius', planet.radius_earth, 'R⊕'],
-          ['Mass', planet.mass_earth, 'M⊕'],
-          ['Period', planet.period_days, 'd'],
-          ['SMA', planet.semi_major_axis_au, 'AU'],
-          ['T_eq', planet.eq_temperature_k, 'K'],
-          ['Flux (S_eff)', planet.habitability.incident_stellar_flux, 'S⊕'],
-        ].map(([label, val, unit]) => (
+          ['Radius', planet.radius_earth, 'R⊕', null],
+          ['Mass', planet.mass_earth, 'M⊕', null],
+          ['Period', planet.period_days, 'd', null],
+          ['SMA', planet.semi_major_axis_au, 'AU', null],
+          ['T_eq', planet.eq_temperature_k, 'K', null],
+          [
+            'Flux (S_eff)',
+            planet.habitability.incident_stellar_flux,
+            'S⊕',
+            planet.habitability.incident_stellar_flux_err,
+          ],
+        ].map(([label, val, unit, err]) => (
           <div key={label as string}>
             <p className="text-xs text-muted-foreground uppercase tracking-wider">{label as string}</p>
             <p className="font-data text-sm text-foreground">
               {val != null ? Number(val).toFixed(3) : '—'}
+              {val != null && err != null && (
+                <span className="text-xs text-muted-foreground"> ± {Number(err).toFixed(2)}</span>
+              )}
               {unit && <span className="text-xs text-muted-foreground ml-1">{unit as string}</span>}
             </p>
           </div>
@@ -68,12 +76,72 @@ export default function PlanetDetailPanel({ name }: { name: string }) {
 
       <Separator />
 
-      <div>
-        <p className="text-xs text-muted-foreground uppercase tracking-wider">Composite</p>
-        <p className="font-data text-2xl text-chart-1 mt-1">{planet.habitability.composite_score?.toFixed(4) ?? '—'}</p>
-        {planet.cluster_name && (
-          <Badge variant="secondary" className="text-xs mt-1">{planet.cluster_name}</Badge>
-        )}
+      <div className="space-y-3">
+        <div className="flex items-start justify-between gap-4">
+          <div>
+            <p className="text-xs text-muted-foreground uppercase tracking-wider">Composite (HZ + Struct + Risk)</p>
+            <p className="font-data text-2xl text-chart-1 mt-1">
+              {planet.habitability.composite_score?.toFixed(4) ?? '—'}
+              {planet.habitability.composite_score != null && (
+                <span className="text-xs text-muted-foreground ml-1.5">
+                  {planet.habitability.composite_score_iqr != null
+                    ? `± ${planet.habitability.composite_score_iqr.toFixed(4)}`
+                    : '± IQR unknown'}
+                </span>
+              )}
+            </p>
+          </div>
+          <div className="text-right">
+            <p className="text-xs text-muted-foreground uppercase tracking-wider">Classic ESI (Standalone)</p>
+            <p className="font-data text-lg text-foreground mt-1">
+              {planet.habitability.similarity_score?.toFixed(4) ?? '—'}
+            </p>
+          </div>
+        </div>
+
+        <div className="flex flex-wrap gap-1.5">
+          {planet.habitability.conservative_hz ? (
+            <Badge className="text-[10px] bg-emerald-600/80 text-white">Conservative HZ</Badge>
+          ) : planet.habitability.optimistic_hz ? (
+            <Badge variant="secondary" className="text-[10px]">Optimistic HZ</Badge>
+          ) : planet.habitability.hz_classification ? (
+            <Badge variant="outline" className="text-[10px]">
+              {planet.habitability.hz_classification.replace('_', ' ').toUpperCase()}
+            </Badge>
+          ) : null}
+          {planet.cluster_name && (
+            <Badge variant="secondary" className="text-[10px]">{planet.cluster_name}</Badge>
+          )}
+          {planet.habitability.mass_estimated_for_esi && (
+            <Badge variant="outline" className="text-[10px] border-amber-500/50 text-amber-400">
+              Mass Est. for ESI
+            </Badge>
+          )}
+          {planet.habitability.radius_provenance && planet.habitability.radius_provenance !== 'measured' && (
+            <Badge variant="outline" className="text-[10px] border-blue-500/50 text-blue-400">
+              Rad: {planet.habitability.radius_provenance}
+            </Badge>
+          )}
+        </div>
+
+        <div className="grid grid-cols-2 gap-3 pt-1 text-xs">
+          <div>
+            <p className="text-muted-foreground">Conservative HZ Prob.</p>
+            <p className="font-data text-foreground">
+              {planet.habitability.prob_conservative != null
+                ? `${(planet.habitability.prob_conservative * 100).toFixed(1)}%`
+                : 'Unknown'}
+            </p>
+          </div>
+          <div>
+            <p className="text-muted-foreground">Optimistic HZ Prob.</p>
+            <p className="font-data text-foreground">
+              {planet.habitability.prob_optimistic != null
+                ? `${(planet.habitability.prob_optimistic * 100).toFixed(1)}%`
+                : 'Unknown'}
+            </p>
+          </div>
+        </div>
       </div>
 
       {esiData.length > 0 && (

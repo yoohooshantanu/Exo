@@ -205,23 +205,24 @@ class TestPosteriorDiagnostics:
 
     def test_unimplemented_diagnostics_not_fabricated(self):
         """Asserts that production posterior records do not fabricate values for uncomputed diagnostics."""
-        post_path = Path("outputs/retrievals/posterior_0610e9c7-e600-4174-91d5-b02569105043.json")
-        if post_path.exists():
-            with open(post_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-            # Parameter correlation matrix is not computed; confirm no fake matrix is presented
-            assert "correlation_matrix" not in data
-            assert "parameter_covariance" not in data
-            # Summary statistics contain only verified percentiles
-            for p, stats in data.get("summary_statistics", {}).items():
-                assert "median" in stats
-                assert "p16" in stats
-                assert "p84" in stats
-                assert "lower_1sigma" in stats
-                assert "upper_1sigma" in stats
-                # No fake kurtosis, skewness, or mean
-                assert "kurtosis" not in stats
-                assert "skewness" not in stats
+        fixtures_file = Path(__file__).resolve().parent / "fixtures" / "retrievals" / "posterior_0610e9c7-e600-4174-91d5-b02569105043.json"
+        post_path = fixtures_file if fixtures_file.exists() else Path("outputs/retrievals/posterior_0610e9c7-e600-4174-91d5-b02569105043.json")
+        assert post_path.exists(), f"Posterior fixture missing: {post_path}"
+        with open(post_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        # Parameter correlation matrix is not computed; confirm no fake matrix is presented
+        assert "correlation_matrix" not in data
+        assert "parameter_covariance" not in data
+        # Summary statistics contain only verified percentiles
+        for p, stats in data.get("summary_statistics", {}).items():
+            assert "median" in stats
+            assert "p16" in stats
+            assert "p84" in stats
+            assert "lower_1sigma" in stats
+            assert "upper_1sigma" in stats
+            # No fake kurtosis, skewness, or mean
+            assert "kurtosis" not in stats
+            assert "skewness" not in stats
 
 
 class TestEvidenceAndConvergenceClassification:
@@ -370,18 +371,19 @@ class TestPosteriorSerializationRoundTrip:
 
     def test_legacy_json_backward_compatibility(self):
         """Verifies that legacy Phase 1 posterior JSON lacking raw_log_weights remains readable."""
-        legacy_path = Path("outputs/retrievals/posterior_49ad8274-c30f-4afe-bd5a-433d4c0a79ce.json")
-        if legacy_path.exists():
-            with open(legacy_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
+        fixtures_file = Path(__file__).resolve().parent / "fixtures" / "retrievals" / "posterior_49ad8274-c30f-4afe-bd5a-433d4c0a79ce.json"
+        legacy_path = fixtures_file if fixtures_file.exists() else Path("outputs/retrievals/posterior_49ad8274-c30f-4afe-bd5a-433d4c0a79ce.json")
+        assert legacy_path.exists(), f"Legacy fixture missing: {legacy_path}"
+        with open(legacy_path, "r", encoding="utf-8") as f:
+            data = json.load(f)
 
-            # Essential legacy fields present
-            assert "retrieval_id" in data
-            assert "samples" in data
-            assert "weights" in data
-            assert "params" in data
-            assert "summary_statistics" in data
-            # Schema v2 fields safely absent, not fabricated
-            assert "raw_log_weights" not in data
-            assert "log_likelihoods" not in data
-            assert len(data["samples"]) == len(data["weights"])
+        # Essential legacy fields present
+        assert "retrieval_id" in data
+        assert "samples" in data
+        assert "weights" in data
+        assert "params" in data
+        assert "summary_statistics" in data
+        # Schema v2 fields safely absent, not fabricated
+        assert "raw_log_weights" not in data
+        assert "log_likelihoods" not in data
+        assert len(data["samples"]) == len(data["weights"])

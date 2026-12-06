@@ -1,137 +1,126 @@
-import numpy as np
-import pandas as pd
+import sys
 from pathlib import Path
 
-# Constants
-G = 6.6743e-11           # m^3 kg^-1 s^-2
-M_EARTH = 5.972e24       # kg
-R_EARTH = 6.371e6        # m
-SIGMA = 5.67e-8          # W m^-2 K^-4
-SEC_PER_GYR = 1e9 * 365.25 * 24 * 3600
+import numpy as np
+import pandas as pd
 
-# Model Assumptions
-EPSILON = 0.1            # Heating efficiency
-M_ENV = 1e-6 * M_EARTH   # 1 bar secondary atmosphere
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
-def compute_t_sat(teff):
-    """
-    Compute saturation time (Gyr) based on spectral type.
-    Uses FGK relation (Jackson+ 2012) ~ 0.1 Gyr.
-    Uses M relation (Engle & Guinan 2018) ~ 1.0+ Gyr.
-    Linearly interpolate between 6000K (0.1 Gyr) and 3000K (1.0 Gyr).
-    """
-    if pd.isna(teff):
-        return 0.5
-    t = 0.1 + 0.9 * (6000 - teff) / (6000 - 3000)
-    return max(0.1, min(1.5, t))
+import modules.xuv_physics as _xuv  # noqa: E402
+from modules.utils import nv  # noqa: E402
 
-def xuv_integral(t_gyr, t_sat_gyr):
-    """
-    Integral of (L_xuv / L_bol) dt over time.
-    L_xuv / L_bol = 1e-3 for t <= t_sat
-    L_xuv / L_bol = 1e-3 * (t / t_sat)^-1.5 for t > t_sat
-    Returns result in seconds (since L_xuv/L_bol is dimensionless).
-    """
-    t_sec = t_gyr * SEC_PER_GYR
-    t_sat_sec = t_sat_gyr * SEC_PER_GYR
-    
-    if t_sec <= t_sat_sec:
-        return 1e-3 * t_sec
-    else:
-        # Integral = 1e-3 * t_sat + 2 * 1e-3 * t_sat * (1 - sqrt(t_sat / t))
-        return 1e-3 * t_sat_sec * (3.0 - 2.0 * np.sqrt(t_sat_sec / t_sec))
+G = _xuv.GRAV_CONSTANT
+M_EARTH = _xuv.M_EARTH_KG
+R_EARTH = _xuv.R_EARTH_M
+SEC_PER_GYR = _xuv.SEC_PER_GYR
+EPSILON = _xuv.XUV_HEATING_EFFICIENCY
+M_ENV = _xuv.ONE_BAR_ENVELOPE_KG
+SOLAR_CONSTANT_W_M2 = _xuv.SOLAR_CONSTANT_W_M2
+compute_t_sat = _xuv.compute_t_sat
+xuv_integral = _xuv.xuv_integral
+compute_mass_loss = _xuv.compute_mass_loss
 
-def compute_mass_loss(teq, radius_earth, mass_earth, t_gyr, t_sat_gyr):
+__all__ = [
+    "G",
+    "M_EARTH",
+    "R_EARTH",
+    "SEC_PER_GYR",
+    "EPSILON",
+    "M_ENV",
+    "SOLAR_CONSTANT_W_M2",
+    "compute_t_sat",
+    "xuv_integral",
+    "compute_mass_loss",
+    "expected_retention",
+    "run_model",
+    "sanity_check",
+]
+
+
+def expected_retention(s_eff, radius_earth, mass_earth, t_sat_gyr, age_gyr, age_is_imputed):
     """
-    Compute total mass lost in kg.
+    Compute atmospheric retention probability using F_bol = S_eff * S_0.
+    Strictly returns NaN when incident stellar flux S_eff or T_sat is missing
+    (no equilibrium temperature / Bond-albedo reconstruction fallback).
+    If age is missing or imputed, marginalize over a uniform 1-10 Gyr prior.
     """
-    if pd.isna(teq):
+    flux_val = nv(s_eff)
+    tsat_val = nv(t_sat_gyr)
+    if flux_val is None or flux_val <= 0 or tsat_val is None or tsat_val <= 0:
         return np.nan
-        
+
+    r_val = nv(radius_earth)
+    m_val = nv(mass_earth)
     # Impute missing mass or radius using rocky density approximation M = R^3
-    if pd.isna(mass_earth) and pd.notna(radius_earth):
-        mass_earth = radius_earth ** 3
-    elif pd.isna(radius_earth) and pd.notna(mass_earth):
-        radius_earth = mass_earth ** (1/3)
-    elif pd.isna(mass_earth) and pd.isna(radius_earth):
+    if m_val is None and r_val is not None and r_val > 0:
+        m_val = r_val ** 3
+    elif r_val is None and m_val is not None and m_val > 0:
+        r_val = m_val ** (1.0 / 3.0)
+    elif r_val is None or m_val is None or r_val <= 0 or m_val <= 0:
         return np.nan
-        
-    rp = radius_earth * R_EARTH
-    mp = mass_earth * M_EARTH
-    
-    # F_bol = 4 * sigma * Teq^4 (assuming zero albedo, full redistribution)
-    f_bol = 4 * SIGMA * (teq ** 4)
-    
-    integral_s = xuv_integral(t_gyr, t_sat_gyr)
-    u_xuv = f_bol * integral_s  # Joules per m^2
-    
-    delta_m = (EPSILON * np.pi * (rp ** 3) * u_xuv) / (G * mp)
-    return delta_m
 
-def expected_retention(teq, radius_earth, mass_earth, t_sat_gyr, age_gyr, age_is_imputed):
-    """
-    Compute retention probability.
-    If age is missing or imputed, marginalize over 1-10 Gyr uniform prior.
-    """
-    if pd.isna(teq):
-        return np.nan
-        
     def retention_from_t(t):
-        dm = compute_mass_loss(teq, radius_earth, mass_earth, t, t_sat_gyr)
-        # Sigmoid: P = 1 / (1 + (Delta M / M_env))
+        dm = compute_mass_loss(flux_val, r_val, m_val, t, tsat_val)
+        if dm is None:
+            return np.nan
         return 1.0 / (1.0 + (dm / M_ENV))
 
-    if pd.notna(age_gyr) and not age_is_imputed:
-        # Real age
-        return retention_from_t(age_gyr)
-    else:
-        # Marginalize (100 samples)
-        t_samples = np.linspace(1.0, 10.0, 100)
-        retentions = [retention_from_t(t) for t in t_samples]
-        return np.mean(retentions)
+    age_val = nv(age_gyr)
+    if age_val is not None and age_val > 0 and not age_is_imputed:
+        return retention_from_t(age_val)
+    t_samples = np.linspace(1.0, 10.0, 100)
+    retentions = [retention_from_t(t) for t in t_samples]
+    return float(np.mean(retentions))
+
 
 def run_model(df):
     """
-    Apply the XUV model to the dataset.
+    Apply the XUV model to a dataset containing incident stellar flux (S_eff).
     """
     results = []
-    
+
     for _, row in df.iterrows():
-        t_sat = compute_t_sat(row['teff'])
+        t_sat = compute_t_sat(row.get("teff"))
+        s_eff = row.get("incident_stellar_flux")
+        if s_eff is None:
+            s_eff = row.get("flux_relative_to_earth")
         retention = expected_retention(
-            teq=row['teq_k'],
-            radius_earth=row['radius_earth'],
-            mass_earth=row['mass_earth'],
+            s_eff=s_eff,
+            radius_earth=row.get("radius_earth"),
+            mass_earth=row.get("mass_earth"),
             t_sat_gyr=t_sat,
-            age_gyr=row['age_gyr'],
-            age_is_imputed=row['age_is_imputed']
+            age_gyr=row.get("age_gyr"),
+            age_is_imputed=bool(row.get("age_is_imputed", False)),
         )
         results.append({
-            'planet_id': row['planet_id'],
-            'planet_name': row['planet_name'],
-            'teff': row['teff'],
-            't_sat_gyr': t_sat,
-            'retention_prob': retention
+            "planet_id": row["planet_id"],
+            "planet_name": row["planet_name"],
+            "teff": row.get("teff"),
+            "t_sat_gyr": t_sat,
+            "retention_prob": retention,
         })
-        
+
     return pd.DataFrame(results)
+
 
 def sanity_check():
     print("--- LUGER & BARNES SANITY CHECK ---")
-    teq = 255.0
+    s_eff = 1.0  # Earth incident flux (S_0 = 1361 W/m^2)
     r = 1.0
     m = 1.0
     age = 4.5
-    
+
     # G-dwarf (Teff = 5800K)
     t_sat_g = compute_t_sat(5800)
-    ret_g = expected_retention(teq, r, m, t_sat_g, age, False)
-    
+    ret_g = expected_retention(s_eff, r, m, t_sat_g, age, False)
+
     # M-dwarf (Teff = 3000K)
     t_sat_m = compute_t_sat(3000)
-    ret_m = expected_retention(teq, r, m, t_sat_m, age, False)
-    
-    print(f"Target: Earth-sized planet at Teq=255K, Age=4.5 Gyr")
+    ret_m = expected_retention(s_eff, r, m, t_sat_m, age, False)
+
+    print("Target: Earth-sized planet at S_eff=1.0 S_earth (1361 W/m^2), Age=4.5 Gyr")
     print(f"G-dwarf (5800K): t_sat = {t_sat_g:.2f} Gyr, Retention = {ret_g:.4e}")
     print(f"M-dwarf (3000K): t_sat = {t_sat_m:.2f} Gyr, Retention = {ret_m:.4e}")
     if ret_m < ret_g:

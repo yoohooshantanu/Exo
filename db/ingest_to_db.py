@@ -250,7 +250,7 @@ STAR_PARAMS = [
     ("logg_gspphot",  "logg_gaia",         "log_cgs"),
     ("st_age",        "age_nasa_gyr",      "gyr"),
     ("age_flame",     "age_gaia_gyr",      "gyr"),
-    ("st_lum",        "luminosity_solar",  "solar_luminosities"),
+    ("st_lum",        "log10_luminosity_solar", "log10(solar_luminosities)"),
     ("distance_pc",   "distance_gaia_pc",  "parsecs"),
     ("sy_dist",       "distance_nasa_pc",  "parsecs"),
     ("dist_best",     "distance_best_pc",  "parsecs"),

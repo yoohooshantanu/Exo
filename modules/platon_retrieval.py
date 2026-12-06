@@ -34,6 +34,7 @@ from modules.retrieval_reproducibility import (
 )
 
 from dotenv import load_dotenv
+from modules.utils import val_or_none_if_limit
 
 try:
     from platon.retriever import CombinedRetriever
@@ -67,10 +68,19 @@ def resolve_retrieval_physical_parameters(
     eq_temperature_k: Optional[float] = None,
     semi_major_axis_au: Optional[float] = None,
     luminosity_solar: Optional[float] = None,
+    log10_luminosity_solar: Optional[float] = None,
+    radius_earth_lim: Optional[int] = None,
+    mass_earth_lim: Optional[int] = None,
+    radius_solar_lim: Optional[int] = None,
+    teff_lim: Optional[int] = None,
+    eq_temperature_lim: Optional[int] = None,
+    semi_major_axis_lim: Optional[int] = None,
+    luminosity_lim: Optional[int] = None,
 ) -> Tuple[Optional[Dict[str, float]], List[str], Dict[str, str]]:
     """
     Validates and resolves physical parameters required for PLATON atmospheric retrieval.
     Never silently substitutes default values (e.g. 5000 K or 1000 K).
+    Values with non-zero limit flags are treated as missing (None).
     
     Derivation rules:
     - Teff: Used if provided, positive, and finite. If missing, derived via Stefan-Boltzmann
@@ -84,6 +94,15 @@ def resolve_retrieval_physical_parameters(
     """
     missing: List[str] = []
     provenance: Dict[str, str] = {}
+
+    radius_earth = val_or_none_if_limit(radius_earth, radius_earth_lim)
+    mass_earth = val_or_none_if_limit(mass_earth, mass_earth_lim)
+    radius_solar = val_or_none_if_limit(radius_solar, radius_solar_lim)
+    teff_best_k = val_or_none_if_limit(teff_best_k, teff_lim)
+    eq_temperature_k = val_or_none_if_limit(eq_temperature_k, eq_temperature_lim)
+    semi_major_axis_au = val_or_none_if_limit(semi_major_axis_au, semi_major_axis_lim)
+    luminosity_solar = val_or_none_if_limit(luminosity_solar, luminosity_lim)
+    log10_luminosity_solar = val_or_none_if_limit(log10_luminosity_solar, luminosity_lim)
 
     def is_valid_num(val: Any) -> bool:
         if val is None:
@@ -123,9 +142,15 @@ def resolve_retrieval_physical_parameters(
     if is_valid_num(teff_best_k):
         teff = float(teff_best_k)
         provenance["teff_k"] = "catalog"
-    elif is_valid_num(radius_solar) and is_valid_num(luminosity_solar):
-        # Derive via Stefan-Boltzmann: Teff = 5778 * (L_* / R_*^2)^(1/4)
-        derived_teff = 5778.0 * ((float(luminosity_solar) / (float(radius_solar) ** 2.0)) ** 0.25)
+    elif is_valid_num(radius_solar) and (is_valid_num(log10_luminosity_solar) or is_valid_num(luminosity_solar)):
+        # Stefan-Boltzmann: Teff = 5778 * (L_* / R_*^2)^(1/4)
+        if is_valid_num(log10_luminosity_solar):
+            # Convert stored log10(L/L_sun) to linear L/L_sun = 10^log10(L)
+            linear_lum = 10.0 ** float(log10_luminosity_solar)
+        else:
+            # Direct linear solar luminosity
+            linear_lum = float(luminosity_solar)
+        derived_teff = 5778.0 * ((linear_lum / (float(radius_solar) ** 2.0)) ** 0.25)
         if derived_teff > 0 and not math.isnan(derived_teff):
             teff = float(derived_teff)
             provenance["teff_k"] = "derived_stefan_boltzmann"
@@ -188,6 +213,59 @@ def resolve_retrieval_physical_parameters(
     return resolved, [], provenance
 
 
+def fetch_and_resolve_retrieval_physical_parameters(
+    session,
+    planet_id: str,
+) -> Tuple[Optional[str], Optional[Dict[str, float]], List[str], Dict[str, str]]:
+    """Fetch active default planet/star parameters and their limit flags, then resolve safely."""
+    phys_row = session.execute(text("""
+        SELECT p.planet_name,
+               MAX(CASE WHEN pp.param_name='radius_earth' THEN pp.value END) AS r_e,
+               MAX(CASE WHEN pp.param_name='radius_earth' THEN (pp.raw_source->>'limit_flag')::int END) AS r_e_lim,
+               MAX(CASE WHEN pp.param_name='mass_earth' THEN pp.value END) AS m_e,
+               MAX(CASE WHEN pp.param_name='mass_earth' THEN (pp.raw_source->>'limit_flag')::int END) AS m_e_lim,
+               MAX(CASE WHEN pp.param_name='eq_temperature_k' THEN pp.value END) AS teq,
+               MAX(CASE WHEN pp.param_name='eq_temperature_k' THEN (pp.raw_source->>'limit_flag')::int END) AS teq_lim,
+               MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS sma_au,
+               MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN (pp.raw_source->>'limit_flag')::int END) AS sma_lim,
+               MAX(CASE WHEN sp.param_name='radius_solar' THEN sp.value END) AS r_s,
+               MAX(CASE WHEN sp.param_name='radius_solar' THEN (sp.raw_source->>'limit_flag')::int END) AS r_s_lim,
+               MAX(CASE WHEN sp.param_name='teff_best_k' THEN sp.value END) AS teff,
+               MAX(CASE WHEN sp.param_name='teff_best_k' THEN (sp.raw_source->>'limit_flag')::int END) AS teff_lim,
+               MAX(CASE WHEN sp.param_name='log10_luminosity_solar' THEN sp.value END) AS lum_s,
+               MAX(CASE WHEN sp.param_name='log10_luminosity_solar' THEN (sp.raw_source->>'limit_flag')::int END) AS lum_lim
+        FROM planets p
+        JOIN stars s ON p.star_id = s.star_id
+        LEFT JOIN planet_parameters pp
+            ON pp.planet_id=p.planet_id AND pp.is_default=true AND pp.valid_to IS NULL
+        LEFT JOIN star_parameters sp
+            ON sp.star_id=s.star_id AND sp.is_default=true AND sp.valid_to IS NULL
+        WHERE p.planet_id = :pid
+        GROUP BY p.planet_name
+    """), {"pid": planet_id}).fetchone()
+
+    if not phys_row:
+        return None, None, ["planet_record"], {}
+
+    resolved_params, missing_params, param_prov = resolve_retrieval_physical_parameters(
+        radius_earth=phys_row.r_e,
+        mass_earth=phys_row.m_e,
+        radius_solar=phys_row.r_s,
+        teff_best_k=phys_row.teff,
+        eq_temperature_k=phys_row.teq,
+        semi_major_axis_au=phys_row.sma_au,
+        log10_luminosity_solar=phys_row.lum_s,
+        radius_earth_lim=phys_row.r_e_lim,
+        mass_earth_lim=phys_row.m_e_lim,
+        radius_solar_lim=phys_row.r_s_lim,
+        teff_lim=phys_row.teff_lim,
+        eq_temperature_lim=phys_row.teq_lim,
+        semi_major_axis_lim=phys_row.sma_lim,
+        luminosity_lim=phys_row.lum_lim,
+    )
+    return phys_row.planet_name, resolved_params, missing_params, param_prov
+
+
 def run_platon_retrieval(
     planet_id: str,
     spec_id: str,
@@ -223,36 +301,13 @@ def run_platon_retrieval(
             return
 
         # 2. Fetch planet & star physical parameters
-        phys_row = session.execute(text("""
-            SELECT p.planet_name, 
-                   MAX(CASE WHEN pp.param_name='radius_earth' THEN pp.value END) as r_e,
-                   MAX(CASE WHEN pp.param_name='mass_earth' THEN pp.value END) as m_e,
-                   MAX(CASE WHEN pp.param_name='eq_temperature_k' THEN pp.value END) as teq,
-                   MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) as sma_au,
-                   MAX(CASE WHEN sp.param_name='radius_solar' THEN sp.value END) as r_s,
-                   MAX(CASE WHEN sp.param_name='teff_best_k' THEN sp.value END) as teff,
-                   MAX(CASE WHEN sp.param_name='luminosity_solar' THEN sp.value END) as lum_s
-            FROM planets p
-            JOIN stars s ON p.star_id = s.star_id
-            LEFT JOIN planet_parameters pp ON pp.planet_id=p.planet_id AND pp.is_default=true
-            LEFT JOIN star_parameters sp ON sp.star_id=s.star_id AND sp.is_default=true
-            WHERE p.planet_id = :pid
-            GROUP BY p.planet_name
-        """), {"pid": planet_id}).fetchone()
+        planet_name, resolved_params, missing_params, param_prov = (
+            fetch_and_resolve_retrieval_physical_parameters(session, planet_id)
+        )
 
-        if not phys_row:
+        if "planet_record" in missing_params:
             mark_failed(retrieval_id, "Planet or star record not found in database.", missing_parameters=["planet_record"])
             return
-
-        resolved_params, missing_params, param_prov = resolve_retrieval_physical_parameters(
-            radius_earth=phys_row.r_e,
-            mass_earth=phys_row.m_e,
-            radius_solar=phys_row.r_s,
-            teff_best_k=phys_row.teff,
-            eq_temperature_k=phys_row.teq,
-            semi_major_axis_au=phys_row.sma_au,
-            luminosity_solar=phys_row.lum_s,
-        )
 
         if not resolved_params:
             err_msg = (
@@ -262,7 +317,6 @@ def run_platon_retrieval(
             mark_failed(retrieval_id, err_msg, missing_parameters=missing_params)
             return
 
-        planet_name = phys_row.planet_name
         r_p_m = float(resolved_params["radius_earth"]) * R_earth
         m_p_kg = float(resolved_params["mass_earth"]) * M_earth
         r_s_m = float(resolved_params["radius_solar"]) * R_sun

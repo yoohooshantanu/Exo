@@ -223,6 +223,9 @@ class TestPlanetDetailEndpoint:
             "composite_score": 0.88,
             "composite_score_iqr": 0.03,
             "is_imputed": False,
+            "is_radius_imputed": False,
+            "mass_estimated_for_esi": True,
+            "radius_provenance": "measured",
             "hz_score": 1.0,
             "incident_stellar_flux": 0.70,
             "incident_stellar_flux_err": 0.04,
@@ -288,6 +291,7 @@ class TestPlanetDetailEndpoint:
         assert hab["hz_classification"] == "conservative"
         assert hab["prob_conservative"] == 0.92
         assert hab["luminosity_source"] == "derived"
+        assert hab["mass_estimated_for_esi"] is True
         app.dependency_overrides.clear()
 
     def test_trappist_1e_out_of_domain_returns_unknown_and_warning(self):
@@ -312,6 +316,7 @@ class TestPlanetDetailEndpoint:
             "composite_score": 0.85,
             "composite_score_iqr": 0.04,
             "is_imputed": False,
+            "mass_estimated_for_esi": False,
             "hz_score": 0.0,
             "incident_stellar_flux": 0.66,
             "incident_stellar_flux_err": 0.03,
@@ -372,6 +377,7 @@ class TestPlanetDetailEndpoint:
         assert hab["optimistic_hz"] is False
         assert hab["prob_conservative"] is None
         assert hab["prob_optimistic"] is None
+        assert hab["mass_estimated_for_esi"] is False
         assert hab["invalid_draw_fraction"] == 1.0
         app.dependency_overrides.clear()
 

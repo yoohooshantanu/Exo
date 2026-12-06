@@ -1870,6 +1870,9 @@ def evaluate_retrieval_reproducibility(
     return status, notes
 
 
+DEFAULT_OUTPUTS_ROOT: Path = Path(__file__).resolve().parent.parent / "outputs"
+
+
 def find_replay_evidence(
     retrieval_id: str,
     replays_dir: Optional[Path] = None,
@@ -1880,7 +1883,7 @@ def find_replay_evidence(
     """
     if not retrieval_id:
         return None
-    rdir = replays_dir or (Path(__file__).resolve().parent.parent / "outputs" / "replays")
+    rdir = replays_dir or (DEFAULT_OUTPUTS_ROOT / "replays")
     if not rdir.is_dir():
         return None
     for p in rdir.glob("**/comparison_report.json"):
@@ -1905,6 +1908,7 @@ def classify_retrieval_four_dimensions(
     execution_status: str = "completed",
     retrieval_id: Optional[str] = None,
     require_disk_verification: bool = False,
+    outputs_root: Optional[Path] = None,
 ) -> FourDimensionalClassification:
     """
     Independently classifies an atmospheric retrieval along four orthogonal dimensions:
@@ -1920,28 +1924,31 @@ def classify_retrieval_four_dimensions(
     # ── Check for persisted artifacts resolution if config is None ────────────
     is_replay_record = False
     manifest_link_verified = False
-    if config is None and retrieval_id:
-        project_root = Path(__file__).resolve().parent.parent
-        # 1. Check primary outputs/retrievals directory
-        retrieval_cfg_file = project_root / "outputs" / "retrievals" / f"config_{retrieval_id}.json"
-        if not retrieval_cfg_file.is_file():
-            retrieval_cfg_file = project_root / "outputs" / "retrievals" / f"{retrieval_id}_config.json"
-        if retrieval_cfg_file.is_file():
-            try:
-                with open(retrieval_cfg_file, "r", encoding="utf-8") as f:
-                    config = json.load(f)
-                if posterior is None:
-                    retrieval_post_file = project_root / "outputs" / "retrievals" / f"posterior_{retrieval_id}.json"
-                    if retrieval_post_file.is_file():
-                        with open(retrieval_post_file, "r", encoding="utf-8") as pf:
-                            posterior = json.load(pf)
-            except Exception as e:
-                notes.append(f"Error reading persisted retrieval files: {e}")
+    root = outputs_root or DEFAULT_OUTPUTS_ROOT
+    ret_dir = root / "retrievals"
+    rep_dir = root / "replays" / f"replay_{retrieval_id}" if retrieval_id else None
 
-        # 2. Check replay directory outputs/replays/replay_{retrieval_id}
-        if config is None:
-            replay_dir = project_root / "outputs" / "replays" / f"replay_{retrieval_id}"
-            preflight_file = replay_dir / "preflight_report.json"
+    if config is None and retrieval_id:
+        # 1. Check primary retrievals directory
+        if ret_dir.is_dir():
+            retrieval_cfg_file = ret_dir / f"config_{retrieval_id}.json"
+            if not retrieval_cfg_file.is_file():
+                retrieval_cfg_file = ret_dir / f"{retrieval_id}_config.json"
+            if retrieval_cfg_file.is_file():
+                try:
+                    with open(retrieval_cfg_file, "r", encoding="utf-8") as f:
+                        config = json.load(f)
+                    if posterior is None:
+                        retrieval_post_file = ret_dir / f"posterior_{retrieval_id}.json"
+                        if retrieval_post_file.is_file():
+                            with open(retrieval_post_file, "r", encoding="utf-8") as pf:
+                                posterior = json.load(pf)
+                except Exception as e:
+                    notes.append(f"Error reading persisted retrieval files: {e}")
+
+        # 2. Check replay directory
+        if config is None and rep_dir and rep_dir.is_dir():
+            preflight_file = rep_dir / "preflight_report.json"
             if preflight_file.is_file():
                 is_replay_record = True
                 try:
@@ -1950,6 +1957,10 @@ def classify_retrieval_four_dimensions(
                     man_path_str = preflight.get("manifest_path")
                     man_sha = preflight.get("manifest_sha256")
                     man_file = Path(man_path_str) if man_path_str else None
+                    if man_file and not man_file.is_file():
+                        candidate = ret_dir / man_file.name
+                        if candidate.is_file():
+                            man_file = candidate
                     if man_file and man_file.is_file() and man_sha:
                         calc_sha = hashlib.sha256(man_file.read_bytes()).hexdigest()
                         if calc_sha.lower() == str(man_sha).lower():
@@ -1963,7 +1974,7 @@ def classify_retrieval_four_dimensions(
                         notes.append("Linked reference manifest file not found on disk.")
 
                     if posterior is None:
-                        post_file = replay_dir / f"posterior_{retrieval_id}.json"
+                        post_file = rep_dir / f"posterior_{retrieval_id}.json"
                         if post_file.is_file():
                             with open(post_file, "r", encoding="utf-8") as pf_post:
                                 posterior = json.load(pf_post)
@@ -2062,7 +2073,7 @@ def classify_retrieval_four_dimensions(
     # ── Dimension 2: Computational Replay Reproducibility ────────────────────
     # Invariant: A recorded seed or rstate_injected alone NEVER qualifies as replay verification!
     if replay_evidence is None and retrieval_id:
-        replay_evidence = find_replay_evidence(str(retrieval_id))
+        replay_evidence = find_replay_evidence(str(retrieval_id), replays_dir=root / "replays")
 
     if replay_evidence is None:
         replay_status = ReplayReproducibility.NOT_ATTEMPTED

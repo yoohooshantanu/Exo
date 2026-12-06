@@ -24,6 +24,7 @@ from dotenv import load_dotenv
 from sqlalchemy import text, insert
 from sqlalchemy.orm import sessionmaker
 from modules.db_sync import create_sync_engine
+from modules.utils import is_limit_flag, is_truthy_flag, parse_raw_source, val_or_none_if_limit
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
@@ -90,26 +91,92 @@ NASA_CLASSES = {
 # ── Data fetching ────────────────────────────────────────────────────────────
 
 def fetch_planet_data(session):
-    """Fetch confirmed planets with clustering features."""
+    """Fetch confirmed planets with clustering features.
+    Applies limit flags across ALL features (setting constrained limits to NaN)
+    and sets density_earth to NaN for planets where mass or radius is imputed,
+    minimum mass (Msini), a limit value, or has unknown provenance."""
     rows = session.execute(text("""
         SELECT
             p.planet_id, p.planet_name, p.discovery_method,
             MAX(CASE WHEN pp.param_name='radius_earth'       THEN pp.value END) AS radius_earth,
+            MAX(CASE WHEN pp.param_name='radius_earth'       THEN pp.is_imputed::int END) AS is_radius_imputed,
+            MAX(CASE WHEN pp.param_name='radius_earth'       THEN (pp.raw_source->>'limit_flag')::int END) AS radius_earth_lim,
+            MAX(CASE WHEN pp.param_name='radius_earth'       THEN pp.raw_source::text END) AS radius_raw_source,
             MAX(CASE WHEN pp.param_name='density_earth'      THEN pp.value END) AS density_earth,
+            MAX(CASE WHEN pp.param_name='density_earth'      THEN (pp.raw_source->>'limit_flag')::int END) AS density_earth_lim,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.is_imputed::int END) AS is_imputed,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN (pp.raw_source->>'limit_flag')::int END) AS mass_earth_lim,
+            MAX(CASE WHEN pp.param_name='mass_earth'        THEN pp.raw_source::text END) AS mass_raw_source,
             MAX(CASE WHEN pp.param_name='period_days'        THEN pp.value END) AS period_days,
+            MAX(CASE WHEN pp.param_name='period_days'        THEN (pp.raw_source->>'limit_flag')::int END) AS period_days_lim,
             MAX(CASE WHEN pp.param_name='eq_temperature_k'   THEN pp.value END) AS eq_temperature_k,
-            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS semi_major_axis_au
+            MAX(CASE WHEN pp.param_name='eq_temperature_k'   THEN (pp.raw_source->>'limit_flag')::int END) AS eq_temperature_lim,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN pp.value END) AS semi_major_axis_au,
+            MAX(CASE WHEN pp.param_name='semi_major_axis_au' THEN (pp.raw_source->>'limit_flag')::int END) AS semi_major_axis_lim
         FROM planets p
         LEFT JOIN planet_parameters pp
             ON pp.planet_id=p.planet_id AND pp.is_default=true AND pp.valid_to IS NULL
         WHERE p.status='confirmed'
         GROUP BY p.planet_id, p.planet_name, p.discovery_method
     """)).fetchall()
-    return pd.DataFrame(rows, columns=[
+    df = pd.DataFrame(rows, columns=[
+        "planet_id", "planet_name", "discovery_method",
+        "radius_earth", "is_radius_imputed", "radius_earth_lim", "radius_raw_source",
+        "density_earth", "density_earth_lim",
+        "is_imputed", "mass_earth_lim", "mass_raw_source",
+        "period_days", "period_days_lim",
+        "eq_temperature_k", "eq_temperature_lim",
+        "semi_major_axis_au", "semi_major_axis_lim"
+    ])
+
+    def clean_density(row):
+        if is_truthy_flag(row.get("is_imputed")) or is_truthy_flag(row.get("is_radius_imputed")):
+            return np.nan
+        if (
+            is_limit_flag(row.get("mass_earth_lim"))
+            or is_limit_flag(row.get("radius_earth_lim"))
+            or is_limit_flag(row.get("density_earth_lim"))
+        ):
+            return np.nan
+        rad_raw = parse_raw_source(row.get("radius_raw_source"))
+        if not rad_raw:
+            return np.nan
+        if is_truthy_flag(rad_raw.get("is_radius_imputed")) or (
+            rad_raw.get("pl_rade_reflink") and "Calculated Value" in str(rad_raw.get("pl_rade_reflink"))
+        ):
+            return np.nan
+        if is_limit_flag(rad_raw.get("limit_flag")):
+            return np.nan
+
+        mass_raw = parse_raw_source(row.get("mass_raw_source"))
+        if not mass_raw:
+            return np.nan
+        if is_truthy_flag(mass_raw.get("is_minimum_mass")) or is_limit_flag(mass_raw.get("limit_flag")):
+            return np.nan
+        if mass_raw.get("pl_bmassprov") not in ("Mass", "Msin(i)/sin(i)"):
+            return np.nan
+
+        val = val_or_none_if_limit(row.get("density_earth"), row.get("density_earth_lim"))
+        return val if val is not None else np.nan
+
+    for feat, lim_col in (
+        ("radius_earth", "radius_earth_lim"),
+        ("period_days", "period_days_lim"),
+        ("eq_temperature_k", "eq_temperature_lim"),
+        ("semi_major_axis_au", "semi_major_axis_lim"),
+    ):
+        cleaned = [
+            val_or_none_if_limit(v, l)
+            for v, l in zip(df[feat].tolist(), df[lim_col].tolist())
+        ]
+        df[feat] = pd.to_numeric(pd.Series(cleaned, index=df.index), errors="coerce")
+
+    df["density_earth"] = pd.to_numeric(df.apply(clean_density, axis=1), errors="coerce")
+    return df[[
         "planet_id", "planet_name", "discovery_method",
         "radius_earth", "density_earth", "period_days",
         "eq_temperature_k", "semi_major_axis_au"
-    ])
+    ]]
 
 
 # ── Imputation ──────────────────────────────────────────────────────────────
